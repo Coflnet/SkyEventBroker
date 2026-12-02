@@ -41,7 +41,7 @@ namespace Coflnet.Sky.EventBroker.Controllers
                 SourceSubIdRegex = target.SourceSubIdRegex,
                 Targets = target.Targets.Select(t => new TargetConnection()
                 {
-                    Target = context.NotificationTargets.Where(nt=>nt.UserId == userId && nt.Id == t.Id).FirstOrDefault(),
+                    Target = GetOwnedTarget(userId, t.Id),
                     Priority = t.Priority
                 }).ToList()
             };
@@ -77,7 +77,7 @@ namespace Coflnet.Sky.EventBroker.Controllers
             // remove targets
             foreach (var item in current.Targets.ToList())
             {
-                if (!target.Targets.Any(t=>t.Id == item.Target.Id))
+                if (!target.Targets.Any(t=>t.Id == item.Target?.Id))
                 {
                     current.Targets.Remove(item);
                 }
@@ -89,13 +89,13 @@ namespace Coflnet.Sky.EventBroker.Controllers
 
         private void AddOrUpdateTarget(string userId, Subscription current, PublicSubscription.TargetLink item)
         {
-            var currentTarget = current.Targets.FirstOrDefault(t => t.Target.Id == item.Id);
+            var currentTarget = current.Targets.FirstOrDefault(t => t.Target?.Id == item.Id && t.Target.UserId == userId);
             if (currentTarget == null)
             {
                 // add new target
                 current.Targets.Add(new TargetConnection()
                 {
-                    Target = context.NotificationTargets.Where(t => t.UserId == userId && t.Id == item.Id).FirstOrDefault(),
+                    Target = GetOwnedTarget(userId, item.Id),
                     Priority = item.Priority,
                     IsDisabled = item.IsDisabled
                 });
@@ -106,6 +106,12 @@ namespace Coflnet.Sky.EventBroker.Controllers
                 currentTarget.Priority = item.Priority;
                 currentTarget.IsDisabled = item.IsDisabled;
             }
+        }
+
+        private NotificationTarget GetOwnedTarget(string userId, int id)
+        {
+            return context.NotificationTargets.FirstOrDefault(t => t.UserId == userId && t.Id == id)
+                ?? throw new CoflnetException("not_found", "Target not found");
         }
 
         private static void AssertSameUser(string userId, Subscription current)

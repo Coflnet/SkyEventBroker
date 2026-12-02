@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
-using System.Net.Sockets;
+using System.Net.Http;
 using System.Reflection;
-using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.EventBroker.Models;
 using Microsoft.Data.Sqlite;
@@ -30,43 +29,28 @@ public class BaseBackgroundServiceTests
         await using var db = new EventDbContext(options);
         await db.Database.EnsureCreatedAsync();
 
-        using var webhook = StartWebhook(out var address);
         var received = 0;
-        _ = Task.Run(async () =>
+        var clients = new StubWebhookClientFactory(_ =>
         {
-            while (webhook.IsListening)
-            {
-                var request = await webhook.GetContextAsync();
-                Interlocked.Increment(ref received);
-                request.Response.StatusCode = (int)HttpStatusCode.NoContent;
-                request.Response.Close();
-            }
+            received++;
+            return HttpStatusCode.NoContent;
         });
-        await AddFlipSubscription(db, address);
-        var background = CreateBackgroundService(db);
+        await AddFlipSubscription(db, "https://discord.com/api/webhooks/123/test-token");
+        var background = CreateBackgroundService(db, clients);
 
         // titles as produced by SkySubscriptions for whitelisted flips; only the auction differs
         await ProcessNotification(background, Flip("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         await ProcessNotification(background, Flip("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
 
         Assert.That(received, Is.EqualTo(2));
-        webhook.Stop();
-    }
-
-    private static HttpListener StartWebhook(out string address)
-    {
-        var port = new TcpListener(IPAddress.Loopback, 0);
-        port.Start();
-        address = $"http://127.0.0.1:{((IPEndPoint)port.LocalEndpoint).Port}/";
-        port.Stop();
-        var server = new HttpListener();
-        server.Prefixes.Add(address);
-        server.Start();
-        return server;
     }
 
     private static async Task AddFlipSubscription(EventDbContext db, string address)
     {
+        // A stale link must never send a notification to another user's target.
+        var foreignTarget = Connect(NotificationTarget.TargetType.DiscordWebhook,
+            "https://discord.com/api/webhooks/456/foreign-token", NotificationTarget.NotifyWhen.ALWAYS);
+        foreignTarget.Target.UserId = "another-user";
         db.Subscriptions.Add(new Subscription
         {
             UserId = UserId,
@@ -75,7 +59,8 @@ public class BaseBackgroundServiceTests
             {
                 // in-game delivery disabled, so only the webhook receives the flip
                 Connect(NotificationTarget.TargetType.InGame, "ingame", NotificationTarget.NotifyWhen.NEVER),
-                Connect(NotificationTarget.TargetType.DiscordWebhook, address, NotificationTarget.NotifyWhen.ALWAYS)
+                Connect(NotificationTarget.TargetType.DiscordWebhook, address, NotificationTarget.NotifyWhen.ALWAYS),
+                foreignTarget
             }
         });
         await db.SaveChangesAsync();
@@ -96,11 +81,12 @@ public class BaseBackgroundServiceTests
             new Dictionary<string, string> { ["userId"] = UserId, ["subId"] = "1" });
     }
 
-    private static BaseBackgroundService CreateBackgroundService(EventDbContext db)
+    private static BaseBackgroundService CreateBackgroundService(EventDbContext db, IHttpClientFactory clients)
     {
         var messageService = new MessageService(db, connection: null, productsApi: null,
             logger: NullLogger<MessageService>.Instance, lockService: null, settingsService: null, config: null,
-            premiumService: null, doubleNotificationPreventer: new DoubleNotificationPreventer(), pushService: null, userApi: null);
+            premiumService: null, doubleNotificationPreventer: new DoubleNotificationPreventer(), pushService: null, userApi: null,
+            httpClients: clients);
         var provider = new ServiceCollection().AddSingleton(messageService).BuildServiceProvider();
         return new BaseBackgroundService(provider.GetRequiredService<IServiceScopeFactory>(),
             new ConfigurationBuilder().Build(), NullLogger<BaseBackgroundService>.Instance);

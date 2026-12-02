@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Commands.Shared;
@@ -264,25 +265,42 @@ public class MessageServiceTests
 
     [TestCase(HttpStatusCode.TooManyRequests, PushResult.TemporaryFailure)]
     [TestCase(HttpStatusCode.ServiceUnavailable, PushResult.TemporaryFailure)]
+    [TestCase(HttpStatusCode.TemporaryRedirect, PushResult.TemporaryFailure)]
     [TestCase(HttpStatusCode.NotFound, PushResult.InvalidToken)]
     [TestCase(HttpStatusCode.NoContent, PushResult.Sent)]
     public async Task WebhookFailureDistinguishesRetryFromInvalidTarget(HttpStatusCode status, PushResult expected)
     {
-        using var port = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        port.Start();
-        var address = $"http://127.0.0.1:{((IPEndPoint)port.LocalEndpoint).Port}/";
-        port.Stop();
-        using var server = new HttpListener();
-        server.Prefixes.Add(address);
-        server.Start();
-        var service = CreateService(null, Mock.Of<IUserApi>());
-        var delivery = service.SendToTarget(new MessageContainer { Message = "Bazaar fill", Link = address },
+        var clients = new StubWebhookClientFactory(request =>
+        {
+            Assert.That(request.Method, Is.EqualTo(System.Net.Http.HttpMethod.Post));
+            Assert.That(request.RequestUri.AbsoluteUri, Is.EqualTo("https://discord.com/api/v10/webhooks/123/test-token?thread_id=456&wait=true"));
+            return status;
+        });
+        var service = CreateService(null, Mock.Of<IUserApi>(), clients);
+        var delivery = await service.SendToTarget(new MessageContainer { Message = "Bazaar fill", Link = "http://example.test" },
+            new NotificationTarget { Type = NotificationTarget.TargetType.DiscordWebhook, Target = "https://discordapp.com/api/v10/webhooks/123/test-token?thread_id=456" });
+        Assert.That(delivery, Is.EqualTo(expected));
+    }
+
+    [TestCase(null)]
+    [TestCase("invalid")]
+    [TestCase("http://discord.com/api/webhooks/123/test-token")]
+    [TestCase("https://example.test/api/webhooks/123/test-token")]
+    [TestCase("https://discord.com.example.test/api/webhooks/123/test-token")]
+    [TestCase("https://user@discord.com/api/webhooks/123/test-token")]
+    [TestCase("https://discord.com:8443/api/webhooks/123/test-token")]
+    [TestCase("https://discord.com/api/webhooks/123/test-token#fragment")]
+    [TestCase("https://discord.com/api/webhooks/123/test-token/other")]
+    public async Task WebhookRejectsInvalidTargetsBeforeCreatingHttpClient(string address)
+    {
+        var clients = new Mock<IHttpClientFactory>(MockBehavior.Strict);
+        var service = CreateService(null, Mock.Of<IUserApi>(), clients.Object);
+
+        var result = await service.SendToTarget(new MessageContainer(),
             new NotificationTarget { Type = NotificationTarget.TargetType.DiscordWebhook, Target = address });
-        var request = await server.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(5));
-        request.Response.StatusCode = (int)status;
-        request.Response.ContentLength64 = 0;
-        request.Response.Close();
-        Assert.That(await delivery, Is.EqualTo(expected));
+
+        Assert.That(result, Is.EqualTo(PushResult.InvalidToken));
+        clients.VerifyNoOtherCalls();
     }
 
     private static PaymentEvent ReminderEvent(string email = "buyer@example.test") => new()
@@ -353,7 +371,7 @@ public class MessageServiceTests
         Assert.That(row.Recipient, Is.Null);
     }
 
-    private static MessageService CreateService(EventDbContext db, IUserApi userApi)
+    private static MessageService CreateService(EventDbContext db, IUserApi userApi, IHttpClientFactory clients = null)
     {
         // GetCurrentValue<AccountInfo> only needs a working ISettingsApi that resolves quickly;
         // NoContent makes it return the default (null) without any retry delay.
@@ -380,7 +398,8 @@ public class MessageServiceTests
             premiumService: null,
             doubleNotificationPreventer: new DoubleNotificationPreventer(),
             pushService: null,
-            userApi: userApi);
+            userApi: userApi,
+            httpClients: clients);
     }
 
     private static MessageContainer CreateStoredMessage(bool storeIfOffline)
@@ -392,5 +411,20 @@ public class MessageServiceTests
             Setings = new Models.Settings { StoreIfOffline = storeIfOffline },
             User = new Models.User { UserId = Guid.NewGuid().ToString("N") }
         };
+    }
+}
+
+internal sealed class StubWebhookClientFactory(Func<HttpRequestMessage, HttpStatusCode> respond) : IHttpClientFactory
+{
+    public HttpClient CreateClient(string name)
+    {
+        Assert.That(name, Is.EqualTo(MessageService.DiscordWebhookClient));
+        return new HttpClient(new StubWebhookHandler(respond));
+    }
+
+    private sealed class StubWebhookHandler(Func<HttpRequestMessage, HttpStatusCode> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(respond(request)));
     }
 }

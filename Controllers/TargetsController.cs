@@ -53,6 +53,7 @@ namespace Coflnet.Sky.EventBroker.Controllers
         [Route("{userId}")]
         public async Task<NotificationTarget> CreateNotification(string userId, [FromBody] NotificationTarget target)
         {
+            ValidateTarget(target);
             target.UserId = userId;
             context.NotificationTargets.Add(target);
             await context.SaveChangesAsync();
@@ -95,9 +96,23 @@ namespace Coflnet.Sky.EventBroker.Controllers
         [Route("{userId}")]
         public async Task UpdateNotification(string userId, [FromBody] NotificationTarget target)
         {
-            target.UserId = userId;
-            context.NotificationTargets.Update(target);
+            var current = await context.NotificationTargets.FirstOrDefaultAsync(t => t.Id == target.Id && t.UserId == userId);
+            if (current == null)
+                throw new CoflnetException("not_found", "Target not found");
+
+            ValidateTarget(target);
+            current.Name = target.Name;
+            current.Type = target.Type;
+            current.Target = target.Target;
+            current.When = target.When;
             await context.SaveChangesAsync();
+        }
+
+        private static void ValidateTarget(NotificationTarget target)
+        {
+            if (target.Type == NotificationTarget.TargetType.DiscordWebhook
+                && !MessageService.TryGetDiscordWebhookUri(target.Target, out _))
+                throw new CoflnetException("invalid_webhook", "Enter a Discord webhook URL.");
         }
 
         /// <summary>
@@ -122,6 +137,7 @@ namespace Coflnet.Sky.EventBroker.Controllers
             if (current.UserId != userId)
                 throw new CoflnetException("not_authorized", "You are not authorized to access this target");
 
+            ValidateTarget(current);
             await messageService.SendToTarget(new MessageContainer()
             {
                 Message = "This is a test notification from sky.coflnet.com",
