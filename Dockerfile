@@ -5,7 +5,7 @@ RUN git clone --depth=1 https://github.com/Coflnet/HypixelSkyblock.git dev \
     && git clone --depth=1 https://github.com/Coflnet/SkyFilter.git
 WORKDIR /build/sky
 COPY SkyBase.csproj SkyBase.csproj
-RUN dotnet restore
+RUN dotnet restore -p:Configuration=Release
 COPY . .
 RUN dotnet publish SkyBase.csproj -c release -o /app /p:UseAppHost=false /p:PublishReadyToRun=true
 
