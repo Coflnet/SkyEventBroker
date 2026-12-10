@@ -63,6 +63,7 @@ namespace Coflnet.Sky.EventBroker.Services
         // Durable consumers deduplicate at enqueue time and must be able to retry failed delivery.
         public async Task<MessageContainer> AddMessage(MessageContainer message, bool retryFailures = false)
         {
+            message.Data = NormalizeData(message.Data);
             if (message.Timestamp == default || message.Timestamp < DateTime.Now - TimeSpan.FromDays(1))
             {
                 message.Timestamp = DateTime.Now;
@@ -151,6 +152,19 @@ namespace Coflnet.Sky.EventBroker.Services
             }
 
             return message;
+        }
+
+        /// <summary>
+        /// The controllers read bodies with System.Text.Json, so an object <see cref="MessageContainer.Data"/> arrives as a
+        /// JsonElement, which Newtonsoft (used to publish to the mod) would write as {"ValueKind":..} and lose the content.
+        /// </summary>
+        internal static object NormalizeData(object data)
+        {
+            if (data is not System.Text.Json.JsonElement element)
+                return data;
+            if (element.ValueKind is System.Text.Json.JsonValueKind.Undefined or System.Text.Json.JsonValueKind.Null)
+                return null;
+            return Newtonsoft.Json.Linq.JToken.Parse(element.GetRawText());
         }
 
         private async Task<long> SendInGame(MessageContainer message)
