@@ -49,6 +49,18 @@ public class MessageServiceTests
     }
 
     [Test]
+    public void NormalizeData_KeepsBodyDataWhenPublishedWithNewtonsoft()
+    {
+        var body = System.Text.Json.JsonSerializer.Deserialize<MessageContainer>("{\"Message\":\"m\",\"Data\":{\"hover\":\"§5lore\"}}");
+
+        body.Data = MessageService.NormalizeData(body.Data);
+
+        var published = Newtonsoft.Json.Linq.JObject.Parse(Newtonsoft.Json.JsonConvert.SerializeObject(body));
+        Assert.That(published["Data"]?["hover"]?.ToString(), Is.EqualTo("§5lore"));
+        Assert.That(MessageService.NormalizeData(System.Text.Json.JsonSerializer.Deserialize<MessageContainer>("{\"Data\":null}").Data), Is.Null);
+    }
+
+    [Test]
     public async Task CleanDb_PreservesOfflineAndScheduledMessages()
     {
         await using var connection = new SqliteConnection("Filename=:memory:");
