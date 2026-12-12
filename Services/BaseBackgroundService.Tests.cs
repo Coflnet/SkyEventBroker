@@ -23,6 +23,39 @@ public class BaseBackgroundServiceTests
     [Test]
     public async Task WhitelistedFlipsOfTheSameItemAreAllSentToWebhook()
     {
+        var received = await CountWebhookDeliveries(null, Flip("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Flip("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+
+        Assert.That(received, Is.EqualTo(2));
+    }
+
+    /// <summary>A missing, null, empty or malformed whitelist must not drop the notification and adds no tag suffix</summary>
+    [TestCase("null", "1")]
+    [TestCase("", "1")]
+    [TestCase("{\"Tags\":[\"a\",\"b\"]}", "1;a,b")]
+    [TestCase("{not json", "1")]
+    public async Task WhitelistDataExtendsSubIdOrIsIgnored(string whitelist, string expectedSubId)
+    {
+        var data = new Dictionary<string, string> { ["userId"] = UserId, ["subId"] = "1", ["whitelist"] = whitelist };
+
+        Assert.That(await CountWebhookDeliveries(expectedSubId, Notification(data)), Is.EqualTo(1));
+    }
+
+    /// <summary>A notification without subId is still delivered with an empty subId, whitelist tags included</summary>
+    [Test]
+    public async Task NotificationWithoutSubIdIsDeliveredWithEmptySubId()
+    {
+        var data = new Dictionary<string, string> { ["userId"] = UserId, ["whitelist"] = "{\"Tags\":[\"a\",\"b\"]}" };
+
+        // an empty filter only matches an empty SourceSubId
+        Assert.That(await CountWebhookDeliveries("", Notification(data)), Is.EqualTo(1));
+    }
+
+    private static FirebaseNotification Notification(Dictionary<string, string> data)
+        => new("New flip", "Costs 1m", "https://sky.coflnet.com/auction/a", null, null, data);
+
+    private static async Task<int> CountWebhookDeliveries(string subIdRegex, params FirebaseNotification[] notifications)
+    {
         await using var connection = new SqliteConnection("Filename=:memory:");
         await connection.OpenAsync();
         var options = new DbContextOptionsBuilder<EventDbContext>().UseSqlite(connection).Options;
@@ -35,17 +68,15 @@ public class BaseBackgroundServiceTests
             received++;
             return HttpStatusCode.NoContent;
         });
-        await AddFlipSubscription(db, "https://discord.com/api/webhooks/123/test-token");
+        await AddFlipSubscription(db, "https://discord.com/api/webhooks/123/test-token", subIdRegex);
         var background = CreateBackgroundService(db, clients);
 
-        // titles as produced by SkySubscriptions for whitelisted flips; only the auction differs
-        await ProcessNotification(background, Flip("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        await ProcessNotification(background, Flip("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-
-        Assert.That(received, Is.EqualTo(2));
+        foreach (var notification in notifications)
+            await ProcessNotification(background, notification);
+        return received;
     }
 
-    private static async Task AddFlipSubscription(EventDbContext db, string address)
+    private static async Task AddFlipSubscription(EventDbContext db, string address, string subIdRegex = null)
     {
         // A stale link must never send a notification to another user's target.
         var foreignTarget = Connect(NotificationTarget.TargetType.DiscordWebhook,
@@ -54,6 +85,7 @@ public class BaseBackgroundServiceTests
         db.Subscriptions.Add(new Subscription
         {
             UserId = UserId,
+            SourceSubIdRegex = subIdRegex,
             SourceType = SourceType.Subscription.ToString(),
             Targets = new List<TargetConnection>
             {
