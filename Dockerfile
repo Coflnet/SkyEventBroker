@@ -2,7 +2,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9
 WORKDIR /build
 RUN git clone --depth=1 https://github.com/Coflnet/HypixelSkyblock.git dev \
     && git clone --depth=1 https://github.com/Coflnet/SkyBackendForFrontend.git \
-    && git clone --depth=1 https://github.com/Coflnet/SkyFilter.git
+    && git clone --depth=1 --branch main https://github.com/Coflnet/SkyFilter.git
 WORKDIR /build/sky
 COPY SkyBase.csproj SkyBase.csproj
 RUN dotnet restore -p:Configuration=Release
