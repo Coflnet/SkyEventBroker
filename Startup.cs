@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net.Http;
 using System.Reflection;
 using Coflnet.Payments.Client.Api;
 using Coflnet.Sky.EventBroker.Migrations;
@@ -72,6 +73,9 @@ namespace Coflnet.Sky.EventBroker
             });
             services.AddHttpClient(nameof(LegalDocumentProvider))
                 .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(30));
+            services.AddHttpClient(MessageService.DiscordWebhookClient)
+                .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+                .RemoveAllLoggers(); // The webhook token is part of the request path.
             services.AddSingleton<LegalDocumentProvider>();
             services.AddHostedService(service =>
                 service.GetRequiredService<LegalDocumentProvider>());

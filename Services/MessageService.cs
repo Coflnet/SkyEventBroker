@@ -13,12 +13,15 @@ using Microsoft.Extensions.Configuration;
 using System.Text;
 using RestSharp;
 using System.Text.RegularExpressions;
+using System.Net.Http;
+using Microsoft.AspNetCore.WebUtilities;
 
 namespace Coflnet.Sky.EventBroker.Services
 {
     public class MessageService
     {
         internal const int CleanupBatchSize = 500;
+        internal const string DiscordWebhookClient = "DiscordWebhook";
         private static readonly Prometheus.Counter purchaseConfirmationNoEmailCount = Prometheus.Metrics.CreateCounter(
             "sky_eventbroker_purchase_confirmation_no_email",
             "How many purchase confirmations were dropped because no email address could be found for the paying user");
@@ -36,11 +39,12 @@ namespace Coflnet.Sky.EventBroker.Services
         private DoubleNotificationPreventer doubleNotificationPreventer;
         private FirebasePushService pushService;
         private Coflnet.Sky.Indexer.Client.Api.IUserApi userApi;
+        private readonly IHttpClientFactory httpClients;
 
         public MessageService(EventDbContext db, ConnectionMultiplexer connection, Payments.Client.Api.ProductsApi productsApi,
                         ILogger<MessageService> logger, AsyncUserLockService lockService, SettingsService settingsService, IConfiguration config, PremiumService premiumService,
                         DoubleNotificationPreventer doubleNotificationPreventer, FirebasePushService pushService,
-                        Coflnet.Sky.Indexer.Client.Api.IUserApi userApi)
+                        Coflnet.Sky.Indexer.Client.Api.IUserApi userApi, IHttpClientFactory httpClients)
         {
             this.pushService = pushService;
             this.db = db;
@@ -53,6 +57,7 @@ namespace Coflnet.Sky.EventBroker.Services
             this.premiumService = premiumService;
             this.doubleNotificationPreventer = doubleNotificationPreventer;
             this.userApi = userApi;
+            this.httpClients = httpClients;
         }
 
         // Durable consumers deduplicate at enqueue time and must be able to retry failed delivery.
@@ -86,6 +91,8 @@ namespace Coflnet.Sky.EventBroker.Services
                 }
                 foreach (var target in sub.Targets)
                 {
+                    if (target.Target == null || target.Target.UserId != sub.UserId)
+                        continue;
                     if (target.IsDisabled)
                     {
                         Logger.LogInformation("target {targetId} ({targetType}) is disabled, skipping; reference {Reference}", target.Target.Id, target.Target.Type, message.Reference);
@@ -171,7 +178,7 @@ namespace Coflnet.Sky.EventBroker.Services
             // Note: this reads the target, not the connection's IsDisabled flag, so the marker still works
             // even though the frontend attaches it with a disabled connection.
             return subs.Where(s => IsAllowed(message, s))
-                .Any(s => s.Targets.Any(t => t.Target.Type == NotificationTarget.TargetType.InGame));
+                .Any(s => s.Targets.Any(t => t.Target?.Type == NotificationTarget.TargetType.InGame && t.Target.UserId == s.UserId));
         }
 
         /// <summary>
@@ -219,14 +226,27 @@ namespace Coflnet.Sky.EventBroker.Services
             return result;
         }
 
+        internal static bool TryGetDiscordWebhookUri(string target, out Uri uri)
+        {
+            if (!Uri.TryCreate(target, UriKind.Absolute, out uri) || !uri.IsWellFormedOriginalString()
+                || uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || uri.UserInfo.Length != 0
+                || uri.Fragment.Length != 0 || uri.Host is not ("discord.com" or "discordapp.com")
+                || !Regex.IsMatch(uri.AbsolutePath, @"\A/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+\z", RegexOptions.NonBacktracking))
+                return false;
+
+            // Legacy webhook URLs use the same path and token on Discord's current host.
+            if (uri.Host == "discordapp.com")
+                uri = new UriBuilder(uri) { Host = "discord.com" }.Uri;
+            return true;
+        }
+
         private async Task<PushResult> SendWebhook(MessageContainer message, NotificationTarget target)
         {
-            var url = target.Target;
-            if (!url.Contains("wait="))
-                url += "?wait=true";
-            if (url == "https://discord.gg/api")
+            if (!TryGetDiscordWebhookUri(target.Target, out var webhook))
                 return PushResult.InvalidToken;
-            using var client = new System.Net.Http.HttpClient();
+            var url = QueryHelpers.ParseQuery(webhook.Query).ContainsKey("wait")
+                ? webhook.AbsoluteUri : QueryHelpers.AddQueryString(webhook.AbsoluteUri, "wait", "true");
+            using var client = httpClients.CreateClient(DiscordWebhookClient);
             if (!(Uri.TryCreate(message.Link, UriKind.Absolute, out var uriResult) && uriResult.Scheme == Uri.UriSchemeHttp))
                 Logger.LogWarning("Notification contained an invalid link; using the default");
             message.Link ??= "https://sky.coflnet.com";
@@ -242,7 +262,7 @@ namespace Coflnet.Sky.EventBroker.Services
                     avatar_url = "https://sky.coflnet.com/logo192.png",
                     } }
             });
-            using var response = await client.PostAsync(url, new System.Net.Http.StringContent(body, Encoding.UTF8, "application/json"));
+            using var response = await client.PostAsync(url, new StringContent(body, Encoding.UTF8, "application/json"));
             Logger.LogInformation("sent to webhook target {targetId} with status {status}; reference {Reference}", target.Id, response.StatusCode, message.Reference);
             if (response.IsSuccessStatusCode)
                 return PushResult.Sent;

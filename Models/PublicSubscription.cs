@@ -22,9 +22,11 @@ public class PublicSubscription
         Targets = new List<TargetLink>();
         foreach (var t in s.Targets)
         {
+            if (t.Target == null || t.Target.UserId != s.UserId)
+                continue;
             Targets.Add(new TargetLink
             {
-                Name = t.Target?.Name,
+                Name = t.Target.Name,
                 Id = t.Target.Id,
                 Priority = t.Priority,
                 IsDisabled = t.IsDisabled

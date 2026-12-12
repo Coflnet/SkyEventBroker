@@ -75,4 +75,31 @@ public class PaymentEvent
 
     /// <summary>True when this payment is the first of a term the buyer asked to extend (instead of falling back to 4-week billing).</summary>
     public bool? SubscriptionIsExtension { get; set; }
+
+    /// <summary>Subscription payments: true on the payment of a switch to a longer term (paid days left of the previous term are kept, nothing is refunded); null otherwise.</summary>
+    public bool? SubscriptionIsTermSwitch { get; set; }
+
+    /// <summary>Term switches: the length of the previous term in weeks (4 or 13).</summary>
+    public int? SubscriptionPreviousBillingWeeks { get; set; }
+
+    /// <summary>Term switches: when the access paid before the switch ended; the new term is added from there.</summary>
+    public DateTime? SubscriptionPreviousAccessEndsAt { get; set; }
+
+    /// <summary>Term switches: when the first cycle after the new term is charged.</summary>
+    public DateTime? SubscriptionNextBillingAt { get; set; }
+
+    /// <summary>Term switches: the automatic promotion that lowered this payment, null without one.</summary>
+    public string SubscriptionPromotionCode { get; set; }
+
+    /// <summary>Trial starts (ConfirmationType "subscription_trial_started"): the length of the free trial in days; null otherwise.</summary>
+    public int? SubscriptionTrialDays { get; set; }
+
+    /// <summary>Trial starts: when the trial ends and <see cref="SubscriptionFirstChargeAmount"/> is charged unless the buyer cancels before. Also set on the first payment after a trial.</summary>
+    public DateTime? SubscriptionTrialEndsAt { get; set; }
+
+    /// <summary>Trial starts: what is charged when the trial ends for <see cref="SubscriptionBillingWeeks"/> weeks, in <see cref="Currency"/>, taxed like <see cref="RenewalTaxTreatment"/>.</summary>
+    public decimal? SubscriptionFirstChargeAmount { get; set; }
+
+    /// <summary>True on the first payment after a free trial (its confirmation was the trial start); null otherwise.</summary>
+    public bool? SubscriptionFollowsTrial { get; set; }
 }
