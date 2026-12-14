@@ -31,7 +31,8 @@ internal static class RenewalReminderModelBuilder
     private static void RequireTerm(PaymentEvent payment)
     {
         if (payment.SubscriptionTermEndsAt == null || payment.SubscriptionBillingWeeks is not > 0)
-            throw new InvalidOperationException(
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.InvalidPayload,
                 "Renewal reminder lacks SubscriptionTermEndsAt or SubscriptionBillingWeeks");
     }
 

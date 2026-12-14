@@ -71,14 +71,10 @@ namespace Coflnet.Sky.EventBroker
                 config.GetRequiredService<ILogger<Startup>>().LogInformation($"Connecting to Redis with '{Configuration["REDIS_HOST"]}'");
                 return StackExchange.Redis.ConnectionMultiplexer.Connect(Configuration["REDIS_HOST"]);
             });
-            services.AddHttpClient(nameof(LegalDocumentProvider))
-                .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(30));
+            LegalDocumentProvider.Register(services);
             services.AddHttpClient(MessageService.DiscordWebhookClient)
                 .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
                 .RemoveAllLoggers(); // The webhook token is part of the request path.
-            services.AddSingleton<LegalDocumentProvider>();
-            services.AddHostedService(service =>
-                service.GetRequiredService<LegalDocumentProvider>());
             services.AddSingleton<ScheduleService>();
             services.AddHostedService(s => s.GetRequiredService<ScheduleService>());
             services.AddHostedService<BaseBackgroundService>();

@@ -35,7 +35,7 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
     /// SmtpClient.Timeout only applies to synchronous sends, so async sends are bounded by this
     /// instead; a stalled SMTP server would otherwise block every confirmation silently.
     /// Generous, since a server may take a while to accept the message after its final ".",
-    /// and a timeout there means a duplicate on retry, but below the 5 minute delivery lease.
+    /// and a timeout there means a duplicate on retry, but below the delivery lease.
     /// </summary>
     internal static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromMinutes(3);
 
@@ -62,8 +62,17 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         string confirmationReference = null,
         CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(toEmail);
-        ArgumentNullException.ThrowIfNull(payment);
+        try
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(toEmail);
+            ArgumentNullException.ThrowIfNull(payment);
+        }
+        catch (ArgumentException exception)
+        {
+            var reason = exception.ParamName == nameof(toEmail)
+                ? PurchaseConfirmationFailure.NoRecipient : PurchaseConfirmationFailure.InvalidPayload;
+            throw new PurchaseConfirmationException(reason, exception.Message, exception);
+        }
 
         var host = config["SMTP_HOST"];
         var user = config["SMTP_USER"];
@@ -71,7 +80,8 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         if (string.IsNullOrWhiteSpace(host)
             || string.IsNullOrWhiteSpace(user)
             || string.IsNullOrWhiteSpace(password))
-            throw new InvalidOperationException(
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.SmtpNotConfigured,
                 "SMTP is not configured (SMTP_HOST/SMTP_USER/SMTP_PASSWORD missing)");
 
         var port = int.TryParse(config["SMTP_PORT"], out var parsedPort)
@@ -82,11 +92,13 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
             await SendReminderAsync(host, port, new NetworkCredential(user, password), toEmail, locale, payment, confirmationReference, cancellationToken);
             return;
         }
-        var documents = legalDocuments.Get(
+        var documents = await legalDocuments.GetForPurchase(
             locale,
             string.IsNullOrWhiteSpace(payment.AgreementId)
-                ? "skycofl"
-                : payment.AgreementId);
+                ? LegalDocumentProvider.DefaultAgreementId
+                : payment.AgreementId,
+            payment,
+            cancellationToken);
         ValidateAgreement(payment, documents);
 
         try
@@ -141,7 +153,7 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
     {
         var german = LocaleHelper.IsGerman(locale);
         var model = RenewalReminderModelBuilder.Build(payment, german);
-        var message = new MailMessage(SenderAddress(config), new MailAddress(toEmail))
+        var message = new MailMessage(SenderAddress(config), RecipientAddress(toEmail))
         {
             Subject = RenewalReminderModelBuilder.Subject(payment, german),
             Body = PurchaseConfirmationRenderer.ToText(model),
@@ -156,6 +168,11 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         return message;
     }
 
+    private static MailAddress RecipientAddress(string email) =>
+        MailAddress.TryCreate(email, out var address) ? address
+            : throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.SmtpRejectedRecipient, "Malformed recipient email address");
+
     /// <summary>The From address with a display name; mail without one is far more likely to be filed as spam.</summary>
     internal static MailAddress SenderAddress(IConfiguration config) =>
         new(
@@ -167,7 +184,7 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         new(config["SMTP_REPLY_TO"] is { Length: > 0 } replyTo ? replyTo : DefaultReplyTo);
 
     /// <summary>
-    /// Sends the message, failing with a <see cref="TimeoutException"/> when the server does not
+    /// Sends the message, reporting an SMTP failure when the server does not
     /// finish within <see cref="SendTimeout"/>. The caller's token is linked, so its
     /// cancellation still surfaces as an <see cref="OperationCanceledException"/>.
     /// </summary>
@@ -189,9 +206,15 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         {
             await client.SendMailAsync(message, timeout.Token);
         }
+        catch (SmtpException exception)
+        {
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.Classify(exception).Reason, exception.Message, exception);
+        }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new TimeoutException(
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.SmtpError,
                 $"SMTP send did not complete within {SendTimeout.TotalSeconds:0.##}s");
         }
     }
@@ -202,6 +225,9 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
     /// </summary>
     internal static void ValidateAgreement(PaymentEvent payment, LegalDocuments documents)
     {
+        PurchaseConfirmationException Mismatch(string reason, string message) =>
+            new(documents.ManifestStale ? PurchaseConfirmationFailure.DocumentsNotLoaded : reason, message);
+
         if (!string.IsNullOrWhiteSpace(payment.AgreementId)
             || !string.IsNullOrWhiteSpace(payment.AgreementHash))
         {
@@ -213,7 +239,8 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
                     payment.AgreementHash,
                     documents.AgreementHash,
                     StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
+                throw Mismatch(
+                    PurchaseConfirmationFailure.AgreementMismatch,
                     "The purchase's accepted agreement root does not match the loaded SkyCofl agreement.");
         }
         else if (!string.IsNullOrWhiteSpace(payment.TermsAcceptanceHash))
@@ -225,7 +252,8 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
                     payment.TermsAcceptanceHash,
                     terms.AcceptanceHash,
                     StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
+                throw Mismatch(
+                    PurchaseConfirmationFailure.TermsMismatch,
                     "The purchase's accepted terms hash does not match the loaded SkyCofl terms document.");
         }
         if (!string.IsNullOrWhiteSpace(payment.WithdrawalVersion)
@@ -233,14 +261,16 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
                 payment.WithdrawalVersion,
                 documents.Withdrawal.Version,
                 StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    "The purchase's withdrawal instructions version does not match the loaded SkyCofl withdrawal document.");
+            throw Mismatch(
+                PurchaseConfirmationFailure.WithdrawalMismatch,
+                "The purchase's withdrawal instructions version does not match the loaded SkyCofl withdrawal document.");
         if (!string.IsNullOrWhiteSpace(payment.WithdrawalSha256)
             && !string.Equals(
                 payment.WithdrawalSha256,
                 documents.Withdrawal.Hash,
                 StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException(
+            throw Mismatch(
+                PurchaseConfirmationFailure.WithdrawalMismatch,
                 "The purchase's withdrawal instructions hash does not match the loaded SkyCofl withdrawal document.");
     }
 
@@ -264,7 +294,7 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         LegalDocuments documents,
         string confirmationReference = null)
     {
-        var message = new MailMessage(SenderAddress(config), new MailAddress(toEmail))
+        var message = new MailMessage(SenderAddress(config), RecipientAddress(toEmail))
         {
             Subject = $"{Title(payment, LocaleHelper.IsGerman(locale))} — Coflnet",
             Body = BuildContent(payment, locale, documents),
@@ -343,7 +373,7 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
 
     private static string TermSwitchTitle(PaymentEvent payment, bool german)
     {
-        var weeks = payment.SubscriptionBillingWeeks.Value;
+        var weeks = SubscriptionTermsSection.RequireBillingWeeks(payment);
         var head = IsMerchantOfRecord(payment)
             ? german ? "Bereitstellungsbestätigung" : "Fulfillment confirmation"
             : german ? "Bestellbestätigung" : "Order confirmation";

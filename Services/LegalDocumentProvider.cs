@@ -2,14 +2,18 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Mail;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Coflnet.Sky.EventBroker.Models;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -19,19 +23,32 @@ public sealed class LegalDocumentProvider : IHostedService
 {
     internal const string DefaultAgreementId = "skycofl";
     internal const string BazaarProAgreementId = "bazaarPro";
+    private const int ArchiveCacheLimit = 32;
     private static readonly string[] ConfirmationAgreementIds =
         [DefaultAgreementId, "expertMarketplace", BazaarProAgreementId];
     private static readonly Uri CoflnetOrigin = new("https://coflnet.com/");
+    private static readonly Regex SafeVersion = new(@"\A[0-9A-Za-z][0-9A-Za-z._-]{0,63}\z");
     private readonly IHttpClientFactory clients;
     private readonly IConfiguration configuration;
     private readonly IHostEnvironment environment;
     private readonly ILogger<LegalDocumentProvider> logger;
+    private readonly TimeSpan retryInterval;
     private readonly CancellationTokenSource stopping = new();
+    private readonly OrderedDictionary<(string Url, string Version, string Hash), LegalDocument> archiveCache = new();
     private Task refreshTask;
 
     // Swapped in atomically once a full (en + de) load succeeds, so readers either see the
     // previous complete snapshot or the new one - never a half-populated one.
-    private volatile Dictionary<string, LegalDocuments> localized;
+    private volatile Snapshot localized;
+
+    internal static void Register(IServiceCollection services)
+    {
+        services.AddHttpClient(nameof(LegalDocumentProvider))
+            .ConfigureHttpClient(client => client.Timeout = TimeSpan.FromSeconds(30))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+        services.AddSingleton<LegalDocumentProvider>();
+        services.AddHostedService(service => service.GetRequiredService<LegalDocumentProvider>());
+    }
 
     public LegalDocumentProvider(
         IHttpClientFactory clients,
@@ -43,6 +60,8 @@ public sealed class LegalDocumentProvider : IHostedService
         this.configuration = configuration;
         this.environment = environment;
         this.logger = logger;
+        retryInterval = TimeSpan.FromSeconds(Math.Clamp(
+            configuration?.GetValue<int?>("LEGAL_MANIFEST_RETRY_SECONDS") ?? 300, 1, 3600));
     }
 
     /// <summary>
@@ -77,30 +96,116 @@ public sealed class LegalDocumentProvider : IHostedService
     /// The documents have not finished loading yet (e.g. coflnet.com is unreachable). Callers
     /// (the purchase confirmation outbox) should simply retry later.
     /// </exception>
-    public LegalDocuments Get(string locale, string agreementId)
+    public LegalDocuments Get(string locale, string agreementId) =>
+        GetLoaded(localized, LocaleHelper.IsGerman(locale) ? "de" : "en", agreementId);
+
+    private static LegalDocuments GetLoaded(Snapshot snapshot, string language, string agreementId)
     {
-        var current = localized;
-        if (current == null)
-            throw new InvalidOperationException(
+        if (snapshot == null)
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.DocumentsNotLoaded,
                 "The SkyCofl legal documents are not loaded yet; try again shortly.");
-        var key = $"{agreementId}:{(LocaleHelper.IsGerman(locale) ? "de" : "en")}";
-        return current.TryGetValue(key, out var documents)
+        return snapshot.Documents.TryGetValue($"{agreementId}:{language}", out var documents)
             ? documents
-            : throw new InvalidOperationException(
+            : throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.DocumentsNotLoaded,
                 $"Agreement {agreementId} is not loaded for purchase confirmation.");
+    }
+
+    internal async Task<LegalDocuments> GetForPurchase(
+        string locale,
+        string agreementId,
+        PaymentEvent payment,
+        CancellationToken cancellationToken = default)
+    {
+        var snapshot = localized;
+        var language = LocaleHelper.IsGerman(locale) ? "de" : "en";
+        var documents = GetLoaded(snapshot, language, agreementId);
+        if (DateTime.UtcNow - snapshot.RefreshedAt > 2 * retryInterval)
+            documents = documents with { ManifestStale = true };
+        var current = documents.Withdrawal;
+        var version = payment.WithdrawalVersion;
+        var hash = payment.WithdrawalSha256;
+        if (string.IsNullOrEmpty(version) || !SafeVersion.IsMatch(version) || !IsSha256(hash)
+            || string.Equals(version, current.Version, StringComparison.OrdinalIgnoreCase)
+            || !TryArchiveUri(current, snapshot.Archive, language, version, hash, out var uri))
+            return documents;
+
+        var archived = await GetArchivedWithdrawal(current, uri, version, hash.ToLowerInvariant(), cancellationToken);
+        return archived == null ? documents : documents with { Withdrawal = archived };
+    }
+
+    private static bool TryArchiveUri(
+        LegalDocument current, List<ArchiveEntry> archive, string language, string version, string hash, out Uri uri)
+    {
+        uri = null;
+        var source = new Uri(current.Url);
+        var entry = archive.FirstOrDefault(item =>
+            string.Equals(item.Version, version, StringComparison.OrdinalIgnoreCase));
+        if (entry?.Locales?.TryGetValue(language, out var listed) == true)
+            return string.Equals(listed.Sha256, hash, StringComparison.OrdinalIgnoreCase)
+                && TryUri(source, listed.Url, out uri);
+
+        var name = current.FileName;
+        var index = name.LastIndexOf(current.Version, StringComparison.Ordinal);
+        if (index < 0)
+            return false;
+        var file = name[..index] + version + name[(index + current.Version.Length)..];
+        return TryUri(source, new Uri(source, "./" + file).AbsoluteUri, out uri);
+    }
+
+    private async Task<LegalDocument> GetArchivedWithdrawal(
+        LegalDocument current, Uri uri, string version, string hash, CancellationToken cancellationToken)
+    {
+        var key = (uri.AbsoluteUri, version, hash);
+        lock (archiveCache)
+        {
+            if (archiveCache.TryGetValue(key, out var cached))
+                return cached;
+        }
+
+        var content = await DownloadArchive(uri, version, cancellationToken);
+        if (content == null || Sha256(content) != hash)
+            return null;
+
+        var archived = new LegalDocument(
+            current.Key, current.Title, Path.GetFileName(uri.AbsolutePath), version, uri.AbsoluteUri, content, hash, null);
+        lock (archiveCache)
+        {
+            if (archiveCache.TryAdd(key, archived) && archiveCache.Count > ArchiveCacheLimit)
+                archiveCache.RemoveAt(0);
+        }
+        return archived;
+    }
+
+    private async Task<byte[]> DownloadArchive(Uri uri, string version, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var client = clients.CreateClient(nameof(LegalDocumentProvider));
+            return await client.GetByteArrayAsync(uri, cancellationToken);
+        }
+        catch (HttpRequestException exception) when (exception.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+        catch (Exception exception) when (exception is HttpRequestException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.DocumentsNotLoaded,
+                $"The archived withdrawal instructions {version} could not be fetched.",
+                exception);
+        }
     }
 
     private async Task RefreshUntilLoaded(CancellationToken cancellationToken)
     {
-        var seconds = Math.Clamp(
-            configuration.GetValue("LEGAL_MANIFEST_RETRY_SECONDS", 300),
-            1,
-            3600);
         while (!cancellationToken.IsCancellationRequested)
         {
             await TryRefresh(cancellationToken);
             if (!cancellationToken.IsCancellationRequested)
-                await Task.Delay(TimeSpan.FromSeconds(seconds), cancellationToken);
+                await Task.Delay(retryInterval, cancellationToken);
         }
     }
 
@@ -213,7 +318,7 @@ public sealed class LegalDocumentProvider : IHostedService
         }
 
         // publish atomically: readers never observe a partially populated set of locales
-        localized = loaded;
+        localized = new(loaded, withdrawal.Archive ?? [], DateTime.UtcNow);
     }
 
     private static async Task<LegalDocument> Download(
@@ -331,7 +436,17 @@ public sealed class LegalDocumentProvider : IHostedService
         public string Version { get; set; }
         public string AcceptanceHash { get; set; }
         public Dictionary<string, Locale> Locales { get; set; } = [];
+        public List<ArchiveEntry> Archive { get; set; }
     }
+
+    private sealed class ArchiveEntry
+    {
+        public string Version { get; set; }
+        public Dictionary<string, Locale> Locales { get; set; } = [];
+    }
+
+    private sealed record Snapshot(
+        Dictionary<string, LegalDocuments> Documents, List<ArchiveEntry> Archive, DateTime RefreshedAt);
 
     private sealed class Locale
     {
@@ -346,7 +461,10 @@ public sealed record LegalDocuments(
     string AgreementUrl,
     byte[] AgreementDescriptor,
     IReadOnlyList<LegalDocument> AgreementDocuments,
-    LegalDocument Withdrawal);
+    LegalDocument Withdrawal)
+{
+    internal bool ManifestStale { get; init; }
+}
 
 public sealed record LegalDocument(
     string Key,

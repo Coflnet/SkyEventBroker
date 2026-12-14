@@ -33,10 +33,12 @@ public class PurchaseConfirmationEmailServiceTests
 
         var watch = Stopwatch.StartNew();
         // the outer WaitAsync fails the test instead of hanging CI if the timeout ever stops reaching the send
-        Assert.ThrowsAsync<TimeoutException>(() => service.SendWithTimeoutAsync(
+        var failure = Assert.ThrowsAsync<PurchaseConfirmationException>(() => service.SendWithTimeoutAsync(
             "127.0.0.1", port, new NetworkCredential("u", "p"), message, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(30)));
 
+        Assert.That(failure.Reason, Is.EqualTo("smtp_error"));
+        Assert.That(failure.Message, Is.EqualTo("SMTP send did not complete within 1s"));
         Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(10)));
     }
 
@@ -231,7 +233,7 @@ public class PurchaseConfirmationEmailServiceTests
     {
         var documents = TestDocuments("en");
 
-        Assert.Throws<InvalidOperationException>(() =>
+        var failure = Assert.Throws<PurchaseConfirmationException>(() =>
             PurchaseConfirmationEmailService.ValidateAgreement(
                 new PaymentEvent
                 {
@@ -239,6 +241,7 @@ public class PurchaseConfirmationEmailServiceTests
                     AgreementHash = agreementHash ?? documents.AgreementHash
                 },
                 documents));
+        Assert.That(failure.Reason, Is.EqualTo("agreement_mismatch"));
     }
 
     [Test]
@@ -246,9 +249,10 @@ public class PurchaseConfirmationEmailServiceTests
     {
         var documents = TestDocuments("en");
 
-        Assert.Throws<InvalidOperationException>(() => PurchaseConfirmationEmailService.ValidateAgreement(
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => PurchaseConfirmationEmailService.ValidateAgreement(
             new PaymentEvent { TermsAcceptanceHash = "not-the-recorded-hash" },
             documents));
+        Assert.That(failure.Reason, Is.EqualTo("terms_mismatch"));
     }
 
     [Test]
@@ -266,9 +270,45 @@ public class PurchaseConfirmationEmailServiceTests
     {
         var documents = TestDocuments("en");
 
-        Assert.Throws<InvalidOperationException>(() => PurchaseConfirmationEmailService.ValidateAgreement(
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => PurchaseConfirmationEmailService.ValidateAgreement(
             new PaymentEvent { WithdrawalVersion = "not-the-loaded-version" },
             documents));
+        Assert.That(failure.Reason, Is.EqualTo("withdrawal_mismatch"));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ValidateAgreement_TrialAndTermSwitchRejectUnacceptedWithdrawalHash(bool trial)
+    {
+        var payment = trial ? TrialStart() : TermSwitch(false);
+        payment.WithdrawalSha256 = "wrong";
+        var failure = Assert.Throws<PurchaseConfirmationException>(() =>
+            PurchaseConfirmationEmailService.ValidateAgreement(payment, TestDocuments("en")));
+        Assert.That(failure.Reason, Is.EqualTo("withdrawal_mismatch"));
+        Assert.That(failure.Message, Is.EqualTo(
+            "The purchase's withdrawal instructions hash does not match the loaded SkyCofl withdrawal document."));
+    }
+
+    [TestCase(" ", "no_recipient")]
+    [TestCase("buyer@example.test", "invalid_payload")]
+    public void SendAsync_InvalidInputPreservesArgumentError(string email, string reason)
+    {
+        var service = new PurchaseConfirmationEmailService(null, null, null);
+        var failure = Assert.ThrowsAsync<PurchaseConfirmationException>(() => service.SendAsync(email, "en", null));
+        Assert.That(failure.Reason, Is.EqualTo(reason));
+        Assert.That(failure.Message, Is.EqualTo(failure.InnerException.Message));
+    }
+
+    [TestCase(null)]
+    [TestCase("subscription_renewal_reminder")]
+    public void SendAsync_MissingSmtpConfigurationIsTagged(string confirmationType)
+    {
+        var service = new PurchaseConfirmationEmailService(
+            new ConfigurationBuilder().Build(), NullLogger<PurchaseConfirmationEmailService>.Instance, null);
+        var failure = Assert.ThrowsAsync<PurchaseConfirmationException>(() =>
+            service.SendAsync("a@example.test", "en", new() { ConfirmationType = confirmationType }));
+        Assert.That(failure.Reason, Is.EqualTo("smtp_not_configured"));
+        Assert.That(failure.Message, Is.EqualTo("SMTP is not configured (SMTP_HOST/SMTP_USER/SMTP_PASSWORD missing)"));
     }
 
     [Test]
@@ -489,6 +529,43 @@ public class PurchaseConfirmationEmailServiceTests
 
     private static string Build(PaymentEvent payment, string locale) =>
         PurchaseConfirmationEmailService.BuildContent(payment, locale, TestDocuments(locale));
+
+    [Test]
+    public void CreateMessage_MalformedRecipientIsPermanent()
+    {
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => PurchaseConfirmationEmailService.CreateMessage(
+            new ConfigurationBuilder().Build(), "invalid", "en", TrialStart(), TestDocuments("en")));
+        Assert.That(PurchaseConfirmationFailure.Classify(failure),
+            Is.EqualTo(("smtp_rejected_recipient", PurchaseConfirmationFailureKind.Permanent)));
+    }
+
+    [Test]
+    public void CreateReminderMessage_MalformedRecipientIsPermanent()
+    {
+        var payment = SubscriptionPayment("stripe", 13);
+        payment.SubscriptionTermEndsAt = DateTime.UtcNow.AddDays(1);
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => PurchaseConfirmationEmailService.CreateReminderMessage(
+            new ConfigurationBuilder().Build(), "invalid", "en", payment));
+        Assert.That(failure.Reason, Is.EqualTo("smtp_rejected_recipient"));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void BuildContent_MissingRequiredBillingWeeksIsInvalidPayload(bool trial)
+    {
+        var payment = trial ? TrialStart() : TermSwitch(false);
+        payment.SubscriptionBillingWeeks = null;
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => Build(payment, "en"));
+        Assert.That(failure.Reason, Is.EqualTo("invalid_payload"));
+    }
+
+    [Test]
+    public void Notes_RenewalWithoutBillingWeeksIsInvalidPayload()
+    {
+        var payment = new PaymentEvent { SubscriptionIsRenewal = true };
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => SubscriptionTermsSection.Notes(payment, false));
+        Assert.That(failure.Reason, Is.EqualTo("invalid_payload"));
+    }
 
     [Test]
     public void BuildContent_NoSubscriptionSectionWithoutBillingWeeks()
@@ -808,8 +885,9 @@ public class PurchaseConfirmationEmailServiceTests
         var payment = BazaarProPayment();
         payment.AgreementHash = new string('c', 64);
 
-        Assert.Throws<InvalidOperationException>(() =>
+        var failure = Assert.Throws<PurchaseConfirmationException>(() =>
             PurchaseConfirmationEmailService.ValidateAgreement(payment, BazaarProDocuments("en")));
+        Assert.That(failure.Reason, Is.EqualTo("agreement_mismatch"));
     }
 
     [Test]

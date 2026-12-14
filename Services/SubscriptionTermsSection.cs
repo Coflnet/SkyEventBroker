@@ -21,14 +21,19 @@ internal static class SubscriptionTermsSection
         PurchaseConfirmationModelBuilder.IsBazaarPro(payment) ? BazaarProAccountUrl : AccountUrl;
 
     public static bool IsSubscription(PaymentEvent payment) =>
-        payment.SubscriptionBillingWeeks is > 0;
+        payment.SubscriptionBillingWeeks is > 0 || payment.SubscriptionIsRenewal == true
+        || payment.SubscriptionIsExtension == true || payment.SubscriptionIsTermSwitch == true || IsTrialStart(payment);
+
+    internal static int RequireBillingWeeks(PaymentEvent payment) =>
+        payment.SubscriptionBillingWeeks is int weeks && weeks > 0 ? weeks
+            : throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.InvalidPayload, "SubscriptionBillingWeeks must be positive for subscriptions");
 
     internal const string TrialStartedType = "subscription_trial_started";
 
     /// <summary>The confirmation of a subscription that started with a free trial: no payment has been taken yet.</summary>
     public static bool IsTrialStart(PaymentEvent payment) =>
-        IsSubscription(payment)
-        && string.Equals(payment.ConfirmationType?.Trim(), TrialStartedType, StringComparison.OrdinalIgnoreCase);
+        string.Equals(payment.ConfirmationType?.Trim(), TrialStartedType, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The first payment after a trial, when the event names the day the trial ended.</summary>
     private static bool IsFirstPaymentAfterTrial(PaymentEvent payment) =>
@@ -44,7 +49,7 @@ internal static class SubscriptionTermsSection
         var end = FormatUtc(TrialEnd(payment));
         var first = TaxStatement.FirstChargeAmount(payment, german);
         var renewal = TaxStatement.RenewalAmount(payment, german);
-        var weeks = payment.SubscriptionBillingWeeks.Value;
+        var weeks = RequireBillingWeeks(payment);
         var next = payment.SubscriptionRenewalWeeks is > 0 ? payment.SubscriptionRenewalWeeks.Value : DefaultRenewalWeeks;
         var when = end.Length > 0 ? end : german ? "Ende des Testzeitraums" : "the end of the trial";
         return german
@@ -55,7 +60,7 @@ internal static class SubscriptionTermsSection
     /// <summary>The billing period row of the overview; null when the event is no subscription payment.</summary>
     public static (string Label, string Value)? BillingPeriod(PaymentEvent payment, bool german) =>
         IsSubscription(payment)
-            ? (german ? "Abrechnungszeitraum" : "Billing period", Weeks(payment.SubscriptionBillingWeeks.Value, german))
+            ? (german ? "Abrechnungszeitraum" : "Billing period", Weeks(RequireBillingWeeks(payment), german))
             : null;
 
     /// <summary>Renewal terms and how to cancel; empty when the event is no subscription payment.</summary>
@@ -66,7 +71,7 @@ internal static class SubscriptionTermsSection
         var cancel = CancelLine(payment, german);
         if (IsTrialStart(payment))
             return [cancel];
-        var weeks = payment.SubscriptionBillingWeeks.Value;
+        var weeks = RequireBillingWeeks(payment);
         var next = payment.SubscriptionIsExtension == true
             ? ExtensionSentence(payment, weeks, german)
             : IsCompleteTermSwitch(payment)

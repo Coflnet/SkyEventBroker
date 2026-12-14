@@ -1,5 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net.Mail;
+using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.EventBroker.Models;
@@ -54,12 +60,14 @@ public class PurchaseConfirmationDeliveryServiceTests
             Mock.Of<IUserApi>(),
             NullLogger<PurchaseConfirmationDeliveryService>.Instance);
 
+        const string sentName = "sky_eventbroker_purchase_confirmation_sent_total";
+        var before = Value(await MetricsText(), sentName);
         Assert.That(await service.ProcessOneAsync(), Is.True);
         db.ChangeTracker.Clear();
         var failed = await db.PurchaseConfirmationDeliveries.SingleAsync();
         Assert.That(failed.SentAt, Is.Null);
         Assert.That(failed.Attempts, Is.EqualTo(1));
-        Assert.That(failed.LastError, Is.Not.Empty);
+        Assert.That(failed.LastError, Is.EqualTo("[other] InvalidOperationException: temporary SMTP failure"));
 
         failed.NextAttemptAt = DateTime.UtcNow.AddSeconds(-1);
         await db.SaveChangesAsync();
@@ -71,7 +79,9 @@ public class PurchaseConfirmationDeliveryServiceTests
             .AsNoTracking()
             .SingleAsync();
         Assert.That(sender.Deliveries, Has.Count.EqualTo(1));
+        Assert.That(Value(await MetricsText(), sentName), Is.EqualTo(before + 1));
         Assert.That(sent.SentAt, Is.Not.Null);
+        Assert.That(sent.LastError, Is.Null);
         Assert.That(sent.Attempts, Is.EqualTo(2));
         Assert.That(sent.Recipient, Is.Null);
         Assert.That(sent.Payload, Is.Null);
@@ -128,66 +138,285 @@ public class PurchaseConfirmationDeliveryServiceTests
         Assert.That(failed.NextAttemptAt, Is.GreaterThan(DateTime.UtcNow));
     }
 
-    [Test]
-    public async Task ProcessOne_RowIsParkedAfterMaxAttemptsAndNotReturnedAgain()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ProcessOne_Plain550RetriesFastThenEvery30MinutesUntil48Hours(bool reminder)
     {
-        // Regression test: a permanently failing row (bad address, mismatched terms hash, ...)
-        // used to retry forever; it must be parked (FailedAt set) after the max attempt count and
-        // then be excluded from the claim query.
         await using var connection = new SqliteConnection("Filename=:memory:");
         await connection.OpenAsync();
-        var options = new DbContextOptionsBuilder<EventDbContext>()
-            .UseSqlite(connection)
-            .Options;
-        await using var db = new EventDbContext(options);
-        await db.Database.EnsureCreatedAsync();
-        var payment = new PaymentEvent
-        {
-            UserId = "42",
-            ProductId = "7",
-            PaymentProvider = "stripe",
-            PaymentProviderTransactionId = "pi_parked",
-            Timestamp = DateTime.UtcNow
-        };
-        db.PurchaseConfirmationDeliveries.Add(
-            new PurchaseConfirmationDelivery
-            {
-                Reference = "mailPARKED0000000000000000001",
-                Recipient = "buyer@example.test",
-                Locale = "en-US",
-                Payload = JsonConvert.SerializeObject(payment),
-                CreatedAt = DateTime.UtcNow,
-                NextAttemptAt = DateTime.UtcNow
-            });
-        await db.SaveChangesAsync();
+        var (service, db, sender) = await DeliverySetup(connection, reminder ? DateTime.UtcNow.AddDays(7) : null);
+        await using var _ = db;
+        sender.Failure = new SmtpException(SmtpStatusCode.MailboxUnavailable, "sender denied");
+        var deliveries = db.PurchaseConfirmationDeliveries;
 
-        var sender = new RecordingSender { AlwaysFail = true };
-        var service = new PurchaseConfirmationDeliveryService(
-            db,
-            sender,
-            Mock.Of<IUserApi>(),
-            NullLogger<PurchaseConfirmationDeliveryService>.Instance);
-
-        for (var attempt = 0; attempt < 10; attempt++)
+        var kind = reminder ? "renewal_reminder" : "purchase_confirmation";
+        var prefix = $"sky_eventbroker_{kind}_";
+        const string label = "{reason=\"smtp_error\"}";
+        var before = await MetricsText();
+        for (var attempt = 1; attempt <= 11; attempt++)
         {
+            await deliveries.ExecuteUpdateAsync(u => u.SetProperty(r => r.NextAttemptAt, DateTime.UtcNow.AddSeconds(-1)));
+            var start = DateTime.UtcNow;
             Assert.That(await service.ProcessOneAsync(), Is.True);
-            db.ChangeTracker.Clear();
-            var row = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
-            if (row.FailedAt != null)
-                break;
-            // skip the real backoff wait so the next iteration's claim query picks it up again
-            row.NextAttemptAt = DateTime.UtcNow.AddSeconds(-1);
-            db.Update(row);
-            await db.SaveChangesAsync();
-            db.ChangeTracker.Clear();
+            var row = await deliveries.AsNoTracking().SingleAsync();
+            var seconds = attempt >= 10 ? 1800 : 1 << Math.Min(attempt, 8);
+            Assert.That(row.Attempts, Is.EqualTo(attempt));
+            Assert.That(row.FailedAt, Is.Null);
+            Assert.That(row.LastError, Does.StartWith("[smtp_error] SmtpException: "));
+            Assert.That(row.NextAttemptAt, Is.InRange(start.AddSeconds(seconds), DateTime.UtcNow.AddSeconds(seconds)));
         }
 
-        var parked = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
-        Assert.That(parked.Attempts, Is.EqualTo(10));
+        var waiting = await MetricsText();
+        var failedName = prefix + "attempt_failed_total" + label;
+        var parkedName = prefix + "parked_total" + label;
+        Assert.That(Value(waiting, failedName), Is.EqualTo(Value(before, failedName) + 11));
+        Assert.That(Value(waiting, parkedName), Is.EqualTo(Value(before, parkedName)));
+
+        await deliveries.ExecuteUpdateAsync(u => u
+            .SetProperty(r => r.CreatedAt, DateTime.UtcNow.AddHours(-48))
+            .SetProperty(r => r.NextAttemptAt, DateTime.UtcNow.AddSeconds(-1)));
+        Assert.That(await service.ProcessOneAsync(), Is.True);
+        var parked = await deliveries.AsNoTracking().SingleAsync();
         Assert.That(parked.FailedAt, Is.Not.Null);
         Assert.That(parked.SentAt, Is.Null);
-
+        Assert.That(parked.LeaseId, Is.Null);
+        Assert.That(parked.LeaseUntil, Is.Null);
+        Assert.That(Value(await MetricsText(), parkedName), Is.EqualTo(Value(before, parkedName) + 1));
         Assert.That(await service.ProcessOneAsync(), Is.False);
+    }
+
+    [TestCase(47, false)]
+    [TestCase(48, true)]
+    public async Task ProcessOne_TransientExpiryUsesRowAgeEvenOnFirstAttempt(int hours, bool shouldPark)
+    {
+        await using var connection = new SqliteConnection("Filename=:memory:");
+        await connection.OpenAsync();
+        var (service, db, sender) = await DeliverySetup(connection);
+        await using var _ = db;
+        sender.Failure = new SmtpException("down");
+        await db.PurchaseConfirmationDeliveries.ExecuteUpdateAsync(u =>
+            u.SetProperty(r => r.CreatedAt, DateTime.UtcNow.AddHours(-hours)));
+
+        await service.ProcessOneAsync();
+
+        var row = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
+        Assert.That(row.FailedAt.HasValue, Is.EqualTo(shouldPark));
+    }
+
+    [TestCase("agreement_mismatch")]
+    [TestCase("terms_mismatch")]
+    [TestCase("withdrawal_mismatch")]
+    public async Task ProcessOne_ManifestSkewGetsAFullSlowRetryEvenOnOldRows(string reason)
+    {
+        await using var connection = new SqliteConnection("Filename=:memory:");
+        await connection.OpenAsync();
+        var (service, db, sender) = await DeliverySetup(connection);
+        await using var _ = db;
+        sender.Failure = new PurchaseConfirmationException(reason, "mismatch");
+        var deliveries = db.PurchaseConfirmationDeliveries;
+
+        await service.ProcessOneAsync();
+        var first = await deliveries.AsNoTracking().SingleAsync();
+        Assert.That(first.FailedAt, Is.Null);
+        Assert.That(first.LastError, Is.EqualTo($"[{reason}] PurchaseConfirmationException: mismatch"));
+
+        await deliveries.ExecuteUpdateAsync(u => u
+            .SetProperty(r => r.Attempts, 10)
+            .SetProperty(r => r.CreatedAt, DateTime.UtcNow.AddMinutes(-29))
+            .SetProperty(r => r.NextAttemptAt, DateTime.UtcNow.AddSeconds(-1)));
+        await service.ProcessOneAsync();
+        Assert.That((await deliveries.AsNoTracking().SingleAsync()).FailedAt, Is.Null);
+
+        await deliveries.ExecuteUpdateAsync(u => u
+            .SetProperty(r => r.CreatedAt, DateTime.UtcNow.AddDays(-3))
+            .SetProperty(r => r.LastError, "[smtp_error] down")
+            .SetProperty(r => r.NextAttemptAt, DateTime.UtcNow.AddSeconds(-1)));
+        await service.ProcessOneAsync();
+        var waiting = await deliveries.AsNoTracking().SingleAsync();
+        Assert.That(waiting.FailedAt, Is.Null);
+        Assert.That(waiting.NextAttemptAt, Is.EqualTo(DateTime.UtcNow.AddMinutes(30)).Within(TimeSpan.FromSeconds(2)));
+
+        // The manifest can catch up partially during the slow interval.
+        if (reason == "agreement_mismatch")
+            sender.Failure = new PurchaseConfirmationException("withdrawal_mismatch", "mismatch");
+        await deliveries.ExecuteUpdateAsync(u => u.SetProperty(r => r.NextAttemptAt, DateTime.UtcNow.AddSeconds(-1)));
+        await service.ProcessOneAsync();
+        Assert.That((await deliveries.AsNoTracking().SingleAsync()).FailedAt, Is.Not.Null);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ProcessOne_PermanentRecipientRejectionParksOnceAndCountsByReason(bool reminder)
+    {
+        await using var connection = new SqliteConnection("Filename=:memory:");
+        await connection.OpenAsync();
+        var (service, db, sender) = await DeliverySetup(connection, reminder ? DateTime.UtcNow.AddDays(7) : null);
+        await using var _ = db;
+        sender.Failure = new SmtpFailedRecipientException(
+            SmtpStatusCode.MailboxUnavailable, "buyer@example.test", "5.1.1 Unknown mailbox");
+        var before = await MetricsText();
+        await service.ProcessOneAsync();
+
+        var row = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
+        Assert.That(row.Attempts, Is.EqualTo(1));
+        Assert.That(row.FailedAt, Is.Not.Null);
+        Assert.That(row.LastError, Does.StartWith("[smtp_rejected_recipient] "));
+        Assert.That(await service.ProcessOneAsync(), Is.False);
+        var after = await MetricsText();
+        var kind = reminder ? "renewal_reminder" : "purchase_confirmation";
+        foreach (var counter in new[] { "parked", "attempt_failed" })
+        {
+            var name = $"sky_eventbroker_{kind}_{counter}_total{{reason=\"smtp_rejected_recipient\"}}";
+            Assert.That(Value(after, name), Is.EqualTo(Value(before, name) + 1));
+        }
+    }
+
+    [Test]
+    public async Task ProcessOne_LeaseCoversIndexerArchiveAndSmtpTimeouts()
+    {
+        await using var connection = new SqliteConnection("Filename=:memory:");
+        await connection.OpenAsync();
+        var (service, db, sender) = await DeliverySetup(connection);
+        await using var _ = db;
+        DateTime? leaseUntil = null;
+        sender.OnSend = () => leaseUntil = db.PurchaseConfirmationDeliveries.AsNoTracking().Single().LeaseUntil;
+        var budget = TimeSpan.FromSeconds(100 + 30) + PurchaseConfirmationEmailService.DefaultSendTimeout;
+        var start = DateTime.UtcNow;
+
+        await service.ProcessOneAsync();
+
+        Assert.That(leaseUntil, Is.GreaterThan(start + budget));
+    }
+
+    [Test]
+    public async Task ProcessOne_ShutdownDuringSendDoesNotCountAsSmtpFailure()
+    {
+        await using var connection = new SqliteConnection("Filename=:memory:");
+        await connection.OpenAsync();
+        var (service, db, sender) = await DeliverySetup(connection);
+        await using var _ = db;
+        using var shutdown = new CancellationTokenSource();
+        sender.OnSend = shutdown.Cancel;
+        sender.Failure = new OperationCanceledException(shutdown.Token);
+        const string metric = "sky_eventbroker_purchase_confirmation_attempt_failed_total{reason=\"smtp_error\"}";
+        var before = Value(await MetricsText(), metric);
+
+        Assert.CatchAsync<OperationCanceledException>(() => service.ProcessOneAsync(shutdown.Token));
+
+        Assert.That(Value(await MetricsText(), metric), Is.EqualTo(before));
+        Assert.That((await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync()).LastError, Is.Null);
+    }
+
+    [Test]
+    public async Task Metrics_InstantiatingServiceExportsEachReasonAndSentCounterOnce()
+    {
+        _ = new PurchaseConfirmationDeliveryService(null, null, null, null);
+        var metrics = await MetricsText();
+        foreach (var kind in new[] { "purchase_confirmation", "renewal_reminder" })
+        {
+            var prefix = $"sky_eventbroker_{kind}_";
+            Assert.That(Value(metrics, prefix + "sent_total"), Is.GreaterThanOrEqualTo(0));
+            Assert.That(metrics.Any(line => line.StartsWith(prefix + "parked_total ", StringComparison.Ordinal)), Is.False);
+            foreach (var reason in PurchaseConfirmationFailure.Reasons)
+            {
+                Assert.That(Value(metrics, $"{prefix}parked_total{{reason=\"{reason}\"}}"), Is.GreaterThanOrEqualTo(0));
+                Assert.That(Value(metrics, $"{prefix}attempt_failed_total{{reason=\"{reason}\"}}"), Is.GreaterThanOrEqualTo(0));
+            }
+        }
+    }
+
+    private static async Task<string[]> MetricsText()
+    {
+        using var buffer = new MemoryStream();
+        await Prometheus.Metrics.DefaultRegistry.CollectAndExportAsTextAsync(buffer);
+        return Encoding.UTF8.GetString(buffer.ToArray()).Split('\n');
+    }
+
+    private static double Value(string[] metrics, string name)
+    {
+        var line = metrics.Single(item => item.StartsWith(name + " ", StringComparison.Ordinal));
+        return double.Parse(line[(name.Length + 1)..], CultureInfo.InvariantCulture);
+    }
+
+    [TestCase(550, "5.7.1 Relaying denied")]
+    [TestCase(553, "Sender rejected")]
+    [TestCase(550, "Mailbox unavailable")]
+    [TestCase(550, "5.2.2 Quota exceeded")]
+    [TestCase(550, "5.1.11 Other address status")]
+    [TestCase(550, "5.7.1 Policy denied, see 5.1.1")]
+    public void Classify_RelayRejectionsAreTransient(int status, string reply)
+    {
+        var failure = new SmtpFailedRecipientException((SmtpStatusCode)status, "a@b.test", reply);
+        Assert.That(PurchaseConfirmationFailure.Classify(failure),
+            Is.EqualTo(("smtp_error", PurchaseConfirmationFailureKind.Transient)));
+    }
+
+    [TestCase("5.1.1")]
+    [TestCase("5.1.10")]
+    [TestCase("5.1.0")]
+    [TestCase("5.2.1")]
+    public void Classify_BadMailboxIsPermanent(string code)
+    {
+        var failure = new SmtpFailedRecipientException(SmtpStatusCode.MailboxUnavailable, "a@b.test", code + " Rejected");
+        Assert.That(PurchaseConfirmationFailure.Classify(failure),
+            Is.EqualTo(("smtp_rejected_recipient", PurchaseConfirmationFailureKind.Permanent)));
+    }
+
+    private static IEnumerable<TestCaseData> ClassifierCases()
+    {
+        yield return new(new SmtpFailedRecipientException(SmtpStatusCode.MailboxBusy, "a@b.test"), "smtp_error");
+        yield return new(new SmtpFailedRecipientException(SmtpStatusCode.MailboxUnavailable, ""), "smtp_error");
+        yield return new(new SmtpFailedRecipientException(SmtpStatusCode.TransactionFailed, "a@b.test"), "smtp_error");
+        yield return new(new SmtpException(SmtpStatusCode.MailboxUnavailable), "smtp_error");
+        yield return new(new SocketException(), "smtp_error");
+        yield return new(new TaskCanceledException(), "smtp_error");
+        yield return new(new TimeoutException(), "smtp_error");
+        yield return new(new IOException(), "smtp_error");
+        yield return new(new ApiException(404, "missing"), "no_recipient");
+        yield return new(new ApiException(500, "down"), "recipient_lookup_failed");
+        yield return new(new System.Net.Http.HttpRequestException(), "recipient_lookup_failed");
+        yield return new(new DbUpdateException("db"), "database");
+        yield return new(new Exception("outer", new SqliteException("down", 1)), "database");
+        yield return new(new PurchaseConfirmationException("recipient_lookup_failed", "down", new TimeoutException()),
+            "recipient_lookup_failed");
+        yield return new(new PurchaseConfirmationException("unexpected", "x"), "other");
+        yield return new(new InvalidOperationException("unknown"), "other");
+    }
+
+    [TestCaseSource(nameof(ClassifierCases))]
+    public void Classify_TransientFailuresUseFixedReasons(Exception exception, string reason)
+    {
+        Assert.That(PurchaseConfirmationFailure.Classify(exception),
+            Is.EqualTo((reason, PurchaseConfirmationFailureKind.Transient)));
+    }
+
+    [Test]
+    public void LastError_BoundsTextAndParsesOnlyKnownReasons()
+    {
+        var error = PurchaseConfirmationFailure.FormatError("smtp_error", new SmtpException(new string('x', 2100)));
+        Assert.That(error, Has.Length.EqualTo(2000));
+        Assert.That(PurchaseConfirmationFailure.ParseReason(error), Is.EqualTo("smtp_error"));
+        Assert.That(PurchaseConfirmationFailure.ParseReason("[unexpected] x"), Is.Null);
+        Assert.That(PurchaseConfirmationFailure.ParseReason("[malformed"), Is.Null);
+    }
+
+    [TestCase(null)]
+    [TestCase("null")]
+    [TestCase("{")]
+    public async Task ProcessOne_InvalidPayloadNeedsOperatorReview(string payload)
+    {
+        await using var connection = new SqliteConnection("Filename=:memory:");
+        await connection.OpenAsync();
+        var (service, db, sender) = await DeliverySetup(connection);
+        await using var _ = db;
+        await db.PurchaseConfirmationDeliveries.ExecuteUpdateAsync(u => u.SetProperty(r => r.Payload, payload));
+
+        await service.ProcessOneAsync();
+
+        var row = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
+        Assert.That(row.FailedAt, Is.Not.Null);
+        Assert.That(row.LastError, Does.StartWith("[invalid_payload] "));
+        Assert.That(sender.Deliveries, Is.Empty);
     }
 
     [Test]
@@ -241,8 +470,9 @@ public class PurchaseConfirmationDeliveryServiceTests
         Assert.That(sent.SentAt, Is.Not.Null);
     }
 
-    [Test]
-    public async Task ProcessOne_RowHasNoRecipientAndIndexerStillHasNone_SchedulesRetryInsteadOfSendingOrParking()
+    [TestCase(404, "no_recipient")]
+    [TestCase(503, "recipient_lookup_failed")]
+    public async Task ProcessOne_IndexerErrorsRetryWithReason(int status, string reason)
     {
         // Mirrors the production failure: the indexer throws ApiException("user_not_found") for
         // an account with no email on file. Nothing must be sent, and this is a transient/data
@@ -277,7 +507,7 @@ public class PurchaseConfirmationDeliveryServiceTests
 
         var userApi = new Mock<IUserApi>();
         userApi.Setup(api => api.UserEmailGetAsync("42", It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new ApiException(404, "Error calling UserEmailGet: User not found (, user_not_found)"));
+            .ThrowsAsync(new ApiException(status, "Error calling UserEmailGet"));
         var sender = new RecordingSender();
         var service = new PurchaseConfirmationDeliveryService(
             db,
@@ -293,11 +523,12 @@ public class PurchaseConfirmationDeliveryServiceTests
         Assert.That(row.SentAt, Is.Null);
         Assert.That(row.FailedAt, Is.Null);
         Assert.That(row.Attempts, Is.EqualTo(1));
+        Assert.That(row.LastError, Does.StartWith($"[{reason}] "));
         Assert.That(row.NextAttemptAt, Is.GreaterThan(DateTime.UtcNow));
     }
 
-    private static async Task<(PurchaseConfirmationDeliveryService Service, EventDbContext Db, RecordingSender Sender)> ReminderSetup(
-        SqliteConnection connection, DateTime termEndsAt)
+    private static async Task<(PurchaseConfirmationDeliveryService Service, EventDbContext Db, RecordingSender Sender)> DeliverySetup(
+        SqliteConnection connection, DateTime? termEndsAt = null)
     {
         var db = new EventDbContext(new DbContextOptionsBuilder<EventDbContext>().UseSqlite(connection).Options);
         await db.Database.EnsureCreatedAsync();
@@ -306,7 +537,7 @@ public class PurchaseConfirmationDeliveryServiceTests
             UserId = "42",
             PaymentProvider = "stripe",
             PaymentProviderTransactionId = "renewal-reminder:sub_1:20261201",
-            ConfirmationType = "subscription_renewal_reminder",
+            ConfirmationType = termEndsAt.HasValue ? "subscription_renewal_reminder" : null,
             SubscriptionTermEndsAt = termEndsAt
         };
         db.PurchaseConfirmationDeliveries.Add(new PurchaseConfirmationDelivery
@@ -329,7 +560,7 @@ public class PurchaseConfirmationDeliveryServiceTests
     {
         await using var connection = new SqliteConnection("Filename=:memory:");
         await connection.OpenAsync();
-        var (service, db, sender) = await ReminderSetup(connection, DateTime.UtcNow.AddDays(7));
+        var (service, db, sender) = await DeliverySetup(connection, DateTime.UtcNow.AddDays(7));
         await using var _ = db;
 
         Assert.That(await service.ProcessOneAsync(), Is.True);
@@ -346,7 +577,7 @@ public class PurchaseConfirmationDeliveryServiceTests
     {
         await using var connection = new SqliteConnection("Filename=:memory:");
         await connection.OpenAsync();
-        var (service, db, sender) = await ReminderSetup(connection, DateTime.UtcNow.AddMinutes(-1));
+        var (service, db, sender) = await DeliverySetup(connection, DateTime.UtcNow.AddMinutes(-1));
         await using var _ = db;
 
         Assert.That(await service.ProcessOneAsync(), Is.True);
@@ -363,7 +594,7 @@ public class PurchaseConfirmationDeliveryServiceTests
     {
         await using var connection = new SqliteConnection("Filename=:memory:");
         await connection.OpenAsync();
-        var (_, db, sender) = await ReminderSetup(connection, DateTime.UtcNow.AddDays(7));
+        var (_, db, sender) = await DeliverySetup(connection, DateTime.UtcNow.AddDays(7));
         await using var _db = db;
         await db.PurchaseConfirmationDeliveries.ExecuteUpdateAsync(u => u.SetProperty(r => r.Recipient, (string)null));
         var userApi = new Mock<IUserApi>();
@@ -381,7 +612,7 @@ public class PurchaseConfirmationDeliveryServiceTests
     {
         await using var connection = new SqliteConnection("Filename=:memory:");
         await connection.OpenAsync();
-        var (service, db, sender) = await ReminderSetup(connection, DateTime.UtcNow.AddDays(7));
+        var (service, db, sender) = await DeliverySetup(connection, DateTime.UtcNow.AddDays(7));
         await using var _db = db;
         await db.PurchaseConfirmationDeliveries.ExecuteUpdateAsync(u => u.SetProperty(r => r.Recipient, (string)null));
 
@@ -391,6 +622,7 @@ public class PurchaseConfirmationDeliveryServiceTests
         var row = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
         Assert.That(row.SentAt, Is.Null);
         Assert.That(row.FailedAt, Is.Null);
+        Assert.That(row.LastError, Does.StartWith("[no_recipient] "));
         Assert.That(row.NextAttemptAt, Is.GreaterThan(DateTime.UtcNow));
     }
 
@@ -411,8 +643,9 @@ public class PurchaseConfirmationDeliveryServiceTests
 
     private sealed class RecordingSender : IPurchaseConfirmationEmailSender
     {
+        public Action OnSend { get; set; }
         public bool FailNext { get; set; }
-        public bool AlwaysFail { get; set; }
+        public Exception Failure { get; set; }
         public TimeSpan? DelayBeforeFail { get; set; }
         public List<string> Deliveries { get; } = [];
         public List<string> Recipients { get; } = [];
@@ -424,9 +657,12 @@ public class PurchaseConfirmationDeliveryServiceTests
             string confirmationReference = null,
             System.Threading.CancellationToken cancellationToken = default)
         {
+            OnSend?.Invoke();
             if (DelayBeforeFail.HasValue)
                 await Task.Delay(DelayBeforeFail.Value);
-            if (AlwaysFail || FailNext)
+            if (Failure != null)
+                throw Failure;
+            if (FailNext)
             {
                 FailNext = false;
                 throw new InvalidOperationException("temporary SMTP failure");
