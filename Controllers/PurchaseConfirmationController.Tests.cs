@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.EventBroker.Controllers;
@@ -177,6 +179,41 @@ public class PurchaseConfirmationControllerTests
         Assert.That(row.CreatedAt, Is.EqualTo(original.CreatedAt));
         Assert.That(row.Payload, Is.EqualTo(original.Payload));
         Assert.That(row.NextAttemptAt, Is.EqualTo(DateTime.UtcNow).Within(TimeSpan.FromSeconds(30)));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task RequeueInvalidatesExpiredWorkerBeforeLateResult(bool success)
+    {
+        await using var db = await CreateDb();
+        db.PurchaseConfirmationDeliveries.Add(Row("expired"));
+        await db.SaveChangesAsync();
+        var sender = new Mock<IPurchaseConfirmationEmailSender>();
+        var controller = CreateController(db, suppliedToken: OperatorToken);
+        IActionResult result = null;
+        sender.Setup(s => s.SendAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<PaymentEvent>(), "expired", default))
+            .Returns(async () =>
+            {
+                await db.PurchaseConfirmationDeliveries.ExecuteUpdateAsync(u =>
+                    u.SetProperty(r => r.LeaseUntil, DateTime.UtcNow.AddSeconds(-1)));
+                result = await controller.Requeue("expired");
+                if (!success)
+                    throw new PurchaseConfirmationException("invalid_payload", "late failure");
+            });
+        var worker = new PurchaseConfirmationDeliveryService(db, sender.Object, null,
+            NullLogger<PurchaseConfirmationDeliveryService>.Instance);
+
+        await worker.ProcessOneAsync();
+
+        Assert.That(result, Is.TypeOf<NoContentResult>());
+        var row = await db.PurchaseConfirmationDeliveries.AsNoTracking().SingleAsync();
+        Assert.That(row.SentAt, Is.Null);
+        Assert.That(row.FailedAt, Is.Null);
+        Assert.That(row.Payload, Is.EqualTo("{}"));
+        Assert.That(row.LastError, Is.Null);
+        Assert.That(row.Attempts, Is.Zero);
+        Assert.That(row.LeaseId, Is.Null);
+        Assert.That(row.LeaseUntil, Is.Null);
     }
 
     [Test]

@@ -31,7 +31,7 @@ public class PurchaseConfirmationDelivery
     public Guid? LeaseId { get; set; }
     public DateTime? LeaseUntil { get; set; }
 
-    /// <summary>Delivery failures use the format <c>[reason] Type: message</c>.</summary>
+    /// <summary>Delivery failures use the format <c>[reason] (optional mismatchSince=UTC) Type: message</c>.</summary>
     [MaxLength(2000)]
     public string LastError { get; set; }
 }

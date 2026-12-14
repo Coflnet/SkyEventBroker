@@ -206,16 +206,17 @@ public class PurchaseConfirmationEmailService : IPurchaseConfirmationEmailSender
         {
             await client.SendMailAsync(message, timeout.Token);
         }
+        catch (Exception exception) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // SmtpClient cannot tell us whether the server already accepted DATA.
+            throw new PurchaseConfirmationException(
+                PurchaseConfirmationFailure.SmtpTimeout,
+                $"SMTP send did not complete within {SendTimeout.TotalSeconds:0.##}s", exception);
+        }
         catch (SmtpException exception)
         {
             throw new PurchaseConfirmationException(
                 PurchaseConfirmationFailure.Classify(exception).Reason, exception.Message, exception);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new PurchaseConfirmationException(
-                PurchaseConfirmationFailure.SmtpError,
-                $"SMTP send did not complete within {SendTimeout.TotalSeconds:0.##}s");
         }
     }
 

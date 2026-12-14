@@ -1,12 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Data.Common;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Mail;
 using System.Net.Sockets;
-using System.Text.RegularExpressions;
 using Coflnet.Sky.Indexer.Client.Client;
 using Microsoft.EntityFrameworkCore;
 
@@ -46,6 +46,7 @@ internal static class PurchaseConfirmationFailure
     public const string SmtpNotConfigured = "smtp_not_configured";
     public const string SmtpRejectedRecipient = "smtp_rejected_recipient";
     public const string SmtpError = "smtp_error";
+    public const string SmtpTimeout = "smtp_timeout";
     public const string Database = "database";
     public const string InvalidPayload = "invalid_payload";
     public const string Other = "other";
@@ -54,14 +55,26 @@ internal static class PurchaseConfirmationFailure
     public static readonly IReadOnlyList<string> Reasons =
     [
         AgreementMismatch, TermsMismatch, WithdrawalMismatch, DocumentsNotLoaded, NoRecipient,
-        RecipientLookupFailed, SmtpNotConfigured, SmtpRejectedRecipient, SmtpError, Database, InvalidPayload, Other
+        RecipientLookupFailed, SmtpNotConfigured, SmtpRejectedRecipient, SmtpError, SmtpTimeout, Database, InvalidPayload, Other
     ];
 
     public static bool IsMismatch(string reason) =>
         reason is AgreementMismatch or TermsMismatch or WithdrawalMismatch;
 
-    // SmtpClient includes the enhanced status in the message, even for relay-wide RCPT failures.
-    private static readonly Regex EnhancedStatus = new(@"(?<!\S)[245]\.\d{1,3}\.\d{1,3}(?!\S)");
+    private static bool IsRejectedMailbox(SmtpFailedRecipientException failure)
+    {
+        if (string.IsNullOrWhiteSpace(failure.FailedRecipient) || (int)failure.StatusCode is < 500 or >= 600)
+            return false;
+
+        // SmtpClient exposes the reply only after a localized prefix. Match that exact
+        // prefix so a reference to a mailbox code later in a policy error cannot park it.
+        var prefix = new SmtpFailedRecipientException(failure.StatusCode, failure.FailedRecipient, "").Message;
+        if (!failure.Message.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+        var reply = failure.Message.AsSpan(prefix.Length).TrimStart(" \t");
+        var end = reply.IndexOfAny(' ', '\t');
+        return (end < 0 ? reply : reply[..end]) is "5.1.1" or "5.1.10" or "5.2.1";
+    }
 
     public static (string Reason, PurchaseConfirmationFailureKind Kind) Classify(Exception exception)
     {
@@ -78,13 +91,23 @@ internal static class PurchaseConfirmationFailure
     }
 
     /// <summary>
-    /// The persisted LastError form. The reason is a prefix (no extra column, so no manual
-    /// production migration is needed): <c>[reason] Type: message</c>.
+    /// Keep retry metadata before the potentially truncated exception text.
     /// </summary>
-    public static string FormatError(string reason, Exception exception)
+    public static string FormatError(string reason, Exception exception, DateTime? mismatchSince = null)
     {
-        var error = $"[{reason}] {exception.GetType().Name}: {exception.Message}";
+        var timing = mismatchSince.HasValue ? $"mismatchSince={mismatchSince:O} " : "";
+        var error = $"[{reason}] {timing}{exception.GetType().Name}: {exception.Message}";
         return error.Length > 2000 ? error[..2000] : error;
+    }
+
+    public static DateTime? MismatchSince(string lastError)
+    {
+        const string marker = "mismatchSince=";
+        var fields = lastError?.Split(' ', 3);
+        if (fields is not { Length: >= 2 } || !fields[1].StartsWith(marker, StringComparison.Ordinal))
+            return null;
+        return DateTime.TryParseExact(fields[1].AsSpan(marker.Length), "O", CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind, out var since) ? since : null;
     }
 
     /// <summary>Reads the reason back from a <see cref="FormatError"/> string (null for old rows).</summary>
@@ -102,10 +125,9 @@ internal static class PurchaseConfirmationFailure
     private static string ClassifySingle(Exception exception) => exception switch
     {
         PurchaseConfirmationException tagged => Reasons.Contains(tagged.Reason) ? tagged.Reason : Other,
-        SmtpFailedRecipientException recipient when !string.IsNullOrWhiteSpace(recipient.FailedRecipient)
-            && (int)recipient.StatusCode is >= 500 and < 600
-            && EnhancedStatus.Match(recipient.Message).Value is "5.1.1" or "5.1.10" or "5.1.0" or "5.2.1"
-            => SmtpRejectedRecipient,
+        SmtpFailedRecipientException recipient when IsRejectedMailbox(recipient) => SmtpRejectedRecipient,
+        SmtpException smtp when smtp.GetBaseException() is TimeoutException
+            or SocketException { SocketErrorCode: SocketError.TimedOut } => SmtpTimeout,
         SmtpException or SocketException or IOException or TimeoutException or OperationCanceledException => SmtpError,
         ApiException { ErrorCode: 404 } => NoRecipient,
         ApiException or HttpRequestException => RecipientLookupFailed,

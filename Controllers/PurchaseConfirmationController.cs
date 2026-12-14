@@ -111,6 +111,8 @@ public sealed class PurchaseConfirmationController : ControllerBase
                 && (item.LeaseUntil == null || item.LeaseUntil <= now))
             .ExecuteUpdateAsync(update => update
                 .SetProperty(item => item.FailedAt, (DateTime?)null)
+                .SetProperty(item => item.LeaseId, (Guid?)null)
+                .SetProperty(item => item.LeaseUntil, (DateTime?)null)
                 .SetProperty(item => item.NextAttemptAt, now)
                 .SetProperty(item => item.Attempts, 0)
                 .SetProperty(item => item.LastError, (string)null));

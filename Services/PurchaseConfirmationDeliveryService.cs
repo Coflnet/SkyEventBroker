@@ -13,6 +13,12 @@ namespace Coflnet.Sky.EventBroker.Services;
 
 public sealed class PurchaseConfirmationDeliveryService
 {
+    private static readonly Gauge oldestUnsentAge = Metrics.CreateGauge(
+        "sky_eventbroker_purchase_confirmation_oldest_unsent_age_seconds",
+        "Age of the oldest unsent confirmation or reminder, including parked rows");
+    private static readonly Gauge parkedRows = Metrics.CreateGauge(
+        "sky_eventbroker_purchase_confirmation_parked_rows",
+        "Unsent confirmations and reminders currently parked for operator review");
     private static readonly Counter parkedCount = FailureCounter(
         "sky_eventbroker_purchase_confirmation_parked_total",
         "Purchase confirmations parked for operator review");
@@ -41,7 +47,7 @@ public sealed class PurchaseConfirmationDeliveryService
     private static readonly TimeSpan SlowRetryInterval = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan MaxRowAge = TimeSpan.FromHours(48);
 
-    // Publish zeroes before the first failure so increase() sees the first event for each reason.
+    // Export idle reasons too. The gauges cover rows that predate the first scrape.
     static PurchaseConfirmationDeliveryService()
     {
         foreach (var reason in PurchaseConfirmationFailure.Reasons)
@@ -79,6 +85,21 @@ public sealed class PurchaseConfirmationDeliveryService
         this.logger = logger;
     }
 
+    internal async Task RefreshMetricsAsync(CancellationToken cancellationToken)
+    {
+        var backlog = await db.PurchaseConfirmationDeliveries
+            .Where(row => row.SentAt == null)
+            .GroupBy(row => row.SentAt)
+            .Select(rows => new
+            {
+                Oldest = rows.Min(row => row.CreatedAt),
+                Parked = rows.Count(row => row.FailedAt != null)
+            })
+            .SingleOrDefaultAsync(cancellationToken);
+        parkedRows.Set(backlog?.Parked ?? 0);
+        oldestUnsentAge.Set(backlog == null ? 0 : Math.Max(0, (DateTime.UtcNow - backlog.Oldest).TotalSeconds));
+    }
+
     internal async Task<bool> ProcessOneAsync(
         CancellationToken cancellationToken = default)
     {
@@ -104,8 +125,7 @@ public sealed class PurchaseConfirmationDeliveryService
                 && (row.LeaseUntil == null || row.LeaseUntil <= now))
             .ExecuteUpdateAsync(update => update
                 .SetProperty(row => row.LeaseId, leaseId)
-                .SetProperty(row => row.LeaseUntil, now + LeaseDuration)
-                .SetProperty(row => row.Attempts, row => row.Attempts + 1),
+                .SetProperty(row => row.LeaseUntil, now + LeaseDuration),
                 cancellationToken);
         if (claimed == 0)
             return true;
@@ -115,6 +135,8 @@ public sealed class PurchaseConfirmationDeliveryService
             .AsNoTracking()
             .SingleAsync(item => item.Id == candidateId.Value
                 && item.LeaseId == leaseId, cancellationToken);
+        // Persist the attempt only with its outcome. Shutdown can interrupt a claim.
+        row.Attempts++;
         try
         {
             var payment = ReadPayment(row.Payload);
@@ -139,9 +161,7 @@ public sealed class PurchaseConfirmationDeliveryService
             return true;
         }
 
-        // The email is out. From here a failure must NOT fall into the retry-scheduling path
-        // above, or the customer risks getting emailed twice - if marking as sent keeps failing,
-        // just let the lease expire instead.
+        // SMTP accepted the message. Retry only the database write from here.
         (isReminder ? reminderSentCount : sentCount).Inc();
         logger.LogInformation(
             "Sent {Kind} {Reference} on attempt {Attempts}",
@@ -159,9 +179,10 @@ public sealed class PurchaseConfirmationDeliveryService
         {
             try
             {
-                await db.PurchaseConfirmationDeliveries
+                var updated = await db.PurchaseConfirmationDeliveries
                     .Where(item => item.Id == row.Id && item.LeaseId == row.LeaseId)
                     .ExecuteUpdateAsync(update => update
+                        .SetProperty(item => item.Attempts, row.Attempts)
                         .SetProperty(item => item.SentAt, sentAt)
                         .SetProperty(item => item.Recipient, (string)null)
                         .SetProperty(item => item.Locale, (string)null)
@@ -171,6 +192,9 @@ public sealed class PurchaseConfirmationDeliveryService
                         .SetProperty(item => item.LastError, (string)null),
                         // the email already went out: a shutdown must not stop recording that, or the next pod resends it
                         CancellationToken.None);
+                if (updated == 0)
+                    logger.LogCritical("{Kind} {Reference} was emailed after losing its lease. A duplicate may be sent",
+                        Kind(isReminder), row.Reference);
                 return;
             }
             catch (Exception markException) when (attempt < MarkSentAttempts)
@@ -188,7 +212,7 @@ public sealed class PurchaseConfirmationDeliveryService
             {
                 logger.LogCritical(
                     markException,
-                    "{Kind} {Reference} was emailed but could not be marked as sent after {Attempts} attempts; leaving the lease to expire instead of risking a duplicate send",
+                    "{Kind} {Reference} was emailed but could not be marked as sent after {Attempts} attempts. Lease expiry may cause a duplicate send",
                     Kind(isReminder),
                     row.Reference,
                     MarkSentAttempts);
@@ -243,16 +267,20 @@ public sealed class PurchaseConfirmationDeliveryService
         var now = DateTime.UtcNow;
         var (reason, kind) = PurchaseConfirmationFailure.Classify(exception);
         (isReminder ? reminderAttemptFailedCount : attemptFailedCount).WithLabels(reason).Inc();
-        var error = PurchaseConfirmationFailure.FormatError(reason, exception);
-        var park = kind == PurchaseConfirmationFailureKind.Permanent || RetriesExhausted(row, reason, now);
-        var delay = row.Attempts >= MaxFastAttempts
-            ? SlowRetryInterval
-            : TimeSpan.FromSeconds(Math.Pow(2, Math.Min(row.Attempts, 8)));
+        var mismatch = PurchaseConfirmationFailure.IsMismatch(reason);
+        var mismatchSince = PurchaseConfirmationFailure.MismatchSince(row.LastError);
+        if (mismatch)
+            mismatchSince ??= now;
+        var error = PurchaseConfirmationFailure.FormatError(reason, exception, mismatchSince);
+        var next = kind == PurchaseConfirmationFailureKind.Permanent
+            ? null : NextRetry(row, reason, mismatch ? mismatchSince : null, now);
+        var park = !next.HasValue;
         var updated = await db.PurchaseConfirmationDeliveries
             .Where(item => item.Id == row.Id && item.LeaseId == row.LeaseId)
             .ExecuteUpdateAsync(update => update
                 .SetProperty(item => item.FailedAt, park ? now : (DateTime?)null)
-                .SetProperty(item => item.NextAttemptAt, park ? row.NextAttemptAt : now + delay)
+                .SetProperty(item => item.Attempts, row.Attempts)
+                .SetProperty(item => item.NextAttemptAt, next ?? row.NextAttemptAt)
                 .SetProperty(item => item.LeaseId, (Guid?)null)
                 .SetProperty(item => item.LeaseUntil, (DateTime?)null)
                 .SetProperty(item => item.LastError, error),
@@ -266,14 +294,19 @@ public sealed class PurchaseConfirmationDeliveryService
             Kind(isReminder), row.Reference, row.Attempts, reason, kind, park ? "parked" : "retry scheduled");
     }
 
-    private static bool RetriesExhausted(PurchaseConfirmationDelivery row, string reason, DateTime now)
+    private static DateTime? NextRetry(PurchaseConfirmationDelivery row, string reason, DateTime? mismatchSince, DateTime now)
     {
-        // Require one slow retry for manifest skew, even if an old row only just reached
-        // validation. A different mismatch on the next refresh still counts as skew.
-        if (PurchaseConfirmationFailure.IsMismatch(reason))
-            return row.Attempts > MaxFastAttempts && now - row.CreatedAt >= SlowRetryInterval
-                && PurchaseConfirmationFailure.IsMismatch(PurchaseConfirmationFailure.ParseReason(row.LastError));
-        return now - row.CreatedAt >= MaxRowAge;
+        // A send timeout may follow acceptance. Never extend those sends into the 48-hour retry loop.
+        if (reason == PurchaseConfirmationFailure.SmtpTimeout && row.Attempts >= MaxFastAttempts)
+            return null;
+
+        var deadline = mismatchSince + SlowRetryInterval ?? row.CreatedAt + MaxRowAge;
+        if (now >= deadline)
+            return null;
+        var delay = row.Attempts >= MaxFastAttempts
+            ? SlowRetryInterval
+            : TimeSpan.FromSeconds(Math.Pow(2, Math.Min(row.Attempts, 8)));
+        return now + delay < deadline ? now + delay : deadline;
     }
 
     /// <summary>A reminder whose term already ended by the time it would go out is obsolete: the 4-week billing has started.</summary>
@@ -288,6 +321,7 @@ public sealed class PurchaseConfirmationDeliveryService
         await db.PurchaseConfirmationDeliveries
             .Where(item => item.Id == row.Id && item.LeaseId == leaseId)
             .ExecuteUpdateAsync(update => update
+                .SetProperty(item => item.Attempts, row.Attempts)
                 .SetProperty(item => item.SentAt, DateTime.UtcNow)
                 .SetProperty(item => item.Recipient, (string)null)
                 .SetProperty(item => item.Locale, (string)null)

@@ -37,7 +37,7 @@ public class PurchaseConfirmationEmailServiceTests
             "127.0.0.1", port, new NetworkCredential("u", "p"), message, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(30)));
 
-        Assert.That(failure.Reason, Is.EqualTo("smtp_error"));
+        Assert.That(failure.Reason, Is.EqualTo("smtp_timeout"));
         Assert.That(failure.Message, Is.EqualTo("SMTP send did not complete within 1s"));
         Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(10)));
     }
@@ -554,6 +554,17 @@ public class PurchaseConfirmationEmailServiceTests
     public void BuildContent_MissingRequiredBillingWeeksIsInvalidPayload(bool trial)
     {
         var payment = trial ? TrialStart() : TermSwitch(false);
+        payment.SubscriptionBillingWeeks = null;
+        var failure = Assert.Throws<PurchaseConfirmationException>(() => Build(payment, "en"));
+        Assert.That(failure.Reason, Is.EqualTo("invalid_payload"));
+    }
+
+    [Test]
+    public void BuildContent_FirstPaymentAfterTrialWithoutBillingWeeksIsInvalidPayload()
+    {
+        var payment = SubscriptionPayment("stripe", 4);
+        payment.SubscriptionExternalId = "sub_1";
+        payment.SubscriptionFollowsTrial = true;
         payment.SubscriptionBillingWeeks = null;
         var failure = Assert.Throws<PurchaseConfirmationException>(() => Build(payment, "en"));
         Assert.That(failure.Reason, Is.EqualTo("invalid_payload"));

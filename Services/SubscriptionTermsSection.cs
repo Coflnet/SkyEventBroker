@@ -22,7 +22,8 @@ internal static class SubscriptionTermsSection
 
     public static bool IsSubscription(PaymentEvent payment) =>
         payment.SubscriptionBillingWeeks is > 0 || payment.SubscriptionIsRenewal == true
-        || payment.SubscriptionIsExtension == true || payment.SubscriptionIsTermSwitch == true || IsTrialStart(payment);
+        || payment.SubscriptionIsExtension == true || payment.SubscriptionIsTermSwitch == true
+        || payment.SubscriptionFollowsTrial == true || IsTrialStart(payment);
 
     internal static int RequireBillingWeeks(PaymentEvent payment) =>
         payment.SubscriptionBillingWeeks is int weeks && weeks > 0 ? weeks
