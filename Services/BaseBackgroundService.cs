@@ -188,6 +188,7 @@ namespace Coflnet.Sky.EventBroker.Services
                 cleanUp,
                 notification,
                 lowball,
+                RefreshConfirmationMetrics(stoppingToken),
                 purchaseConfirmationDelivery);
             logger.LogError("A background task exited");
             await completed;
@@ -197,6 +198,25 @@ namespace Coflnet.Sky.EventBroker.Services
         private Task KeepConsuming(string name, ConsumeBackoff backoff, Func<Task> consumeOnce, CancellationToken stoppingToken)
         {
             return ConsumeRetryLoop.RunAsync(name, consumeOnce, backoff, logger, stoppingToken);
+        }
+
+        // Refresh on startup and independently of potentially slow SMTP attempts.
+        private async Task RefreshConfirmationMetrics(CancellationToken stoppingToken)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+            do
+            {
+                try
+                {
+                    using var scope = scopeFactory.CreateScope();
+                    var service = scope.ServiceProvider.GetRequiredService<PurchaseConfirmationDeliveryService>();
+                    await service.RefreshMetricsAsync(stoppingToken);
+                }
+                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogError(exception, "Could not refresh purchase confirmation metrics");
+                }
+            } while (await timer.WaitForNextTickAsync(stoppingToken));
         }
 
         private async Task DeliverPurchaseConfirmations(

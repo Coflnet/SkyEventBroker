@@ -24,7 +24,7 @@ namespace Coflnet.Sky.EventBroker.Services
         internal const string DiscordWebhookClient = "DiscordWebhook";
         private static readonly Prometheus.Counter purchaseConfirmationNoEmailCount = Prometheus.Metrics.CreateCounter(
             "sky_eventbroker_purchase_confirmation_no_email",
-            "How many purchase confirmations were dropped because no email address could be found for the paying user");
+            "Purchase confirmation recipient lookups that failed before enqueueing");
         private static readonly Prometheus.Counter renewalReminderNoEmailCount = Prometheus.Metrics.CreateCounter(
             "sky_eventbroker_renewal_reminder_no_email_total",
             "How many renewal reminders found no email address for the user at queue time (resolved again when sending)");

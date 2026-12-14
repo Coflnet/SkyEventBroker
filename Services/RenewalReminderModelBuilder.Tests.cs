@@ -118,8 +118,8 @@ public class RenewalReminderModelBuilderTests
         var noWeeks = Reminder();
         noWeeks.SubscriptionBillingWeeks = null;
 
-        Assert.Throws<InvalidOperationException>(() => RenewalReminderModelBuilder.Build(noEnd, false));
-        Assert.Throws<InvalidOperationException>(() => RenewalReminderModelBuilder.Subject(noWeeks, true));
+        Assert.Throws<PurchaseConfirmationException>(() => RenewalReminderModelBuilder.Build(noEnd, false));
+        Assert.Throws<PurchaseConfirmationException>(() => RenewalReminderModelBuilder.Subject(noWeeks, true));
     }
 
     [Test]
@@ -163,8 +163,11 @@ public class RenewalReminderModelBuilderTests
         var noTerm = Reminder();
         noTerm.SubscriptionTermEndsAt = null;
 
-        Assert.ThrowsAsync<InvalidOperationException>(() => service.SendAsync("a@example.test", "en", noTerm, "ref"));
-        var exception = Assert.CatchAsync(() => service.SendAsync("a@example.test", "en", Reminder(), "ref"));
-        Assert.That(exception, Is.Not.InstanceOf<NullReferenceException>());
+        var failure = Assert.ThrowsAsync<PurchaseConfirmationException>(() => service.SendAsync("a@example.test", "en", noTerm, "ref"));
+        Assert.That(failure.Reason, Is.EqualTo("invalid_payload"));
+        var smtp = Assert.ThrowsAsync<PurchaseConfirmationException>(() =>
+            service.SendAsync("a@example.test", "en", Reminder(), "ref"));
+        Assert.That(smtp.Reason, Is.EqualTo("smtp_error"));
+        Assert.That(smtp.Message, Is.EqualTo(smtp.InnerException.Message));
     }
 }
