@@ -17,7 +17,7 @@ internal static class PurchaseConfirmationModelBuilder
 {
     private const string PrivacyUrl = "https://coflnet.com/privacy";
     private const string SupportEmail = "support@coflnet.com";
-    internal const string Footer = "Coflnet GmbH, Dorfstraße 27a, 84163 Marklkofen, Germany — Local Court Landshut, HRB 13861 — support@coflnet.com";
+    internal const string Footer = "Coflnet GmbH, Hüttenweg 14, 94556 Neuschönau, Germany — Local Court Passau, HRB 13512 — support@coflnet.com";
 
     public static PurchaseConfirmationModel Build(PaymentEvent payment, bool german, LegalDocuments documents)
     {

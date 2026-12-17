@@ -411,8 +411,16 @@ public class PurchaseConfirmationEmailServiceTests
 
         var positions = headings.Select(heading => text.IndexOf(heading + "\n", StringComparison.Ordinal)).ToArray();
         Assert.That(positions, Is.Ordered.And.All.GreaterThanOrEqualTo(0));
-        Assert.That(text.IndexOf("Coflnet GmbH, Dorfstraße", StringComparison.Ordinal), Is.GreaterThan(positions[^1]));
+        Assert.That(text.IndexOf("Coflnet GmbH, Hüttenweg", StringComparison.Ordinal), Is.GreaterThan(positions[^1]));
         Assert.That(text, Does.EndWith("support@coflnet.com"));
+    }
+
+    [Test]
+    public void Footer_NamesCurrentCompanyAddressAndRegisterCourt()
+    {
+        Assert.That(PurchaseConfirmationModelBuilder.Footer, Does.Contain("Hüttenweg 14, 94556 Neuschönau"));
+        Assert.That(PurchaseConfirmationModelBuilder.Footer, Does.Contain("Local Court Passau, HRB 13512"));
+        Assert.That(PurchaseConfirmationModelBuilder.Footer, Does.Not.Contain("Marklkofen"));
     }
 
     [TestCase("de")]
