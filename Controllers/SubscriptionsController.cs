@@ -6,6 +6,10 @@ using Microsoft.EntityFrameworkCore;
 using System.Collections.Generic;
 using Coflnet.Sky.Core;
 using System;
+using System.ComponentModel.DataAnnotations;
+using System.Data;
+using Microsoft.AspNetCore.Http;
+using Npgsql;
 
 namespace Coflnet.Sky.EventBroker.Controllers
 {
@@ -29,15 +33,45 @@ namespace Coflnet.Sky.EventBroker.Controllers
             var dbVersion = await context.Subscriptions.Where(n => n.UserId == userId).Include(s=>s.Targets).ThenInclude(t=>t.Target).ToListAsync();
             return dbVersion.Select(s => new PublicSubscription(s));
         }
+        /// <summary>Adds a subscription for a user, enforcing the calling service's limit when provided.</summary>
+        /// <param name="userId">Subscription owner.</param>
+        /// <param name="target">Subscription to create.</param>
+        /// <param name="limit">Maximum subscriptions allowed for this user, supplied by the calling service.</param>
         [HttpPost]
-        public async Task<PublicSubscription> CreateSubscription(string userId, [FromBody] PublicSubscription target)
+        [ProducesResponseType(typeof(PublicSubscription), StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status409Conflict)]
+        public async Task<ActionResult<PublicSubscription>> CreateSubscription(string userId, [FromBody] PublicSubscription target,
+            [FromQuery, Range(1, int.MaxValue)] int? limit = null)
         {
-            target.Id = 0;
+            if (limit == null)
+                return await InsertSubscription(userId, target);
+
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    // CockroachDB serializes the count and insertion across replicas, rejecting conflicting transactions.
+                    await using var transaction = await context.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+                    if (await context.Subscriptions.CountAsync(s => s.UserId == userId) >= limit.Value)
+                        return Conflict();
+
+                    var subscription = await InsertSubscription(userId, target);
+                    await transaction.CommitAsync();
+                    return subscription;
+                }
+                catch (Exception e) when (attempt < 2 && e.GetBaseException() is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure })
+                {
+                    context.ChangeTracker.Clear();
+                }
+            }
+        }
+
+        private async Task<PublicSubscription> InsertSubscription(string userId, PublicSubscription target)
+        {
             var subscription = new Subscription()
             {
                 SourceType = target.SourceType.ToString(),
                 UserId = userId,
-                Id = target.Id,
                 SourceSubIdRegex = target.SourceSubIdRegex,
                 Targets = target.Targets.Select(t => new TargetConnection()
                 {
