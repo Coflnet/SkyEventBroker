@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -46,6 +47,40 @@ public class MessageServiceTests
         Assert.That(await db.Messages.CountAsync(), Is.Zero);
         Assert.That(await db.Set<Models.Settings>().CountAsync(), Is.Zero);
         Assert.That(await db.Set<Models.User>().CountAsync(), Is.Zero);
+    }
+
+    [TestCase("""{"hover":"§5lore","legacy":"ignored"}""", "§5lore")]
+    [TestCase("""{"Kind":1,"ChatBatch":["synthetic"]}""", null)]
+    [TestCase("""{"hover":"  "}""", null)]
+    [TestCase("""{"hover":12}""", null)]
+    [TestCase("""[{"hover":"nested"}]""", null)]
+    [TestCase("null", null)]
+    public void SerializeInGameMessage_OnlyPublishesExplicitHttpHover(string data, string expectedHover)
+    {
+        var body = System.Text.Json.JsonSerializer.Deserialize<MessageContainer>($$"""{"Message":"m","Data":{{data}}}""");
+        var originalData = body.Data;
+
+        var published = Newtonsoft.Json.Linq.JObject.Parse(MessageService.SerializeInGameMessage(body));
+
+        Assert.That((string)published["Message"], Is.EqualTo("m"));
+        if (expectedHover == null)
+            Assert.That(published["Data"].Type, Is.EqualTo(Newtonsoft.Json.Linq.JTokenType.Null));
+        else
+        {
+            Assert.That(published["Data"].Children().Count(), Is.EqualTo(1));
+            Assert.That((string)published["Data"]["hover"], Is.EqualTo(expectedHover));
+        }
+        Assert.That(body.Data, Is.SameAs(originalData));
+    }
+
+    [Test]
+    public void SerializeInGameMessage_PreservesNativeBrokerData()
+    {
+        var body = new MessageContainer { Data = new Dictionary<string, string> { ["amount"] = "12" } };
+
+        var published = Newtonsoft.Json.Linq.JObject.Parse(MessageService.SerializeInGameMessage(body));
+
+        Assert.That((string)published["Data"]["amount"], Is.EqualTo("12"));
     }
 
     [Test]

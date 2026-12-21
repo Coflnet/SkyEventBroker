@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using Coflnet.Sky.Commands.Shared;
 using Microsoft.Extensions.Configuration;
 using System.Text;
+using System.Text.Json;
 using RestSharp;
 using System.Text.RegularExpressions;
 using System.Net.Http;
@@ -153,10 +154,22 @@ namespace Coflnet.Sky.EventBroker.Services
             return message;
         }
 
+        internal static string SerializeInGameMessage(MessageContainer message)
+        {
+            // HTTP bodies supply JsonElement data. Publish only the explicit hover, never the older player update payloads.
+            if (message.Data is JsonElement element)
+            {
+                var hover = element.ValueKind == JsonValueKind.Object && element.TryGetProperty("hover", out var text)
+                    && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+                message = message.WithData(string.IsNullOrWhiteSpace(hover) ? null : new { hover });
+            }
+            return JsonConvert.SerializeObject(message);
+        }
+
         private async Task<long> SendInGame(MessageContainer message)
         {
             var pubsub = connection.GetSubscriber();
-            var serialized = JsonConvert.SerializeObject(message);
+            var serialized = SerializeInGameMessage(message);
             return await pubsub.PublishAsync(RedisChannel.Literal("uev" + message.User.UserId), serialized);
         }
 

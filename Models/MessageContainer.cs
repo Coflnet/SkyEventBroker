@@ -37,5 +37,12 @@ namespace Coflnet.Sky.EventBroker.Models
 
         [Timestamp] // auto set on insert or update
         public DateTime? Timestamp { get; set; }
+
+        internal MessageContainer WithData(object data)
+        {
+            var copy = (MessageContainer)MemberwiseClone();
+            copy.Data = data;
+            return copy;
+        }
     }
 }
