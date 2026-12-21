@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using Coflnet.Sky.Commands.Shared;
 using Microsoft.Extensions.Configuration;
 using System.Text;
+using System.Text.Json;
 using RestSharp;
 using System.Text.RegularExpressions;
 using System.Net.Http;
@@ -63,7 +64,6 @@ namespace Coflnet.Sky.EventBroker.Services
         // Durable consumers deduplicate at enqueue time and must be able to retry failed delivery.
         public async Task<MessageContainer> AddMessage(MessageContainer message, bool retryFailures = false)
         {
-            message.Data = NormalizeData(message.Data);
             if (message.Timestamp == default || message.Timestamp < DateTime.Now - TimeSpan.FromDays(1))
             {
                 message.Timestamp = DateTime.Now;
@@ -154,23 +154,22 @@ namespace Coflnet.Sky.EventBroker.Services
             return message;
         }
 
-        /// <summary>
-        /// The controllers read bodies with System.Text.Json, so an object <see cref="MessageContainer.Data"/> arrives as a
-        /// JsonElement, which Newtonsoft (used to publish to the mod) would write as {"ValueKind":..} and lose the content.
-        /// </summary>
-        internal static object NormalizeData(object data)
+        internal static string SerializeInGameMessage(MessageContainer message)
         {
-            if (data is not System.Text.Json.JsonElement element)
-                return data;
-            if (element.ValueKind is System.Text.Json.JsonValueKind.Undefined or System.Text.Json.JsonValueKind.Null)
-                return null;
-            return Newtonsoft.Json.Linq.JToken.Parse(element.GetRawText());
+            // HTTP bodies supply JsonElement data. Publish only the explicit hover, never the older player update payloads.
+            if (message.Data is JsonElement element)
+            {
+                var hover = element.ValueKind == JsonValueKind.Object && element.TryGetProperty("hover", out var text)
+                    && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+                message = message.WithData(string.IsNullOrWhiteSpace(hover) ? null : new { hover });
+            }
+            return JsonConvert.SerializeObject(message);
         }
 
         private async Task<long> SendInGame(MessageContainer message)
         {
             var pubsub = connection.GetSubscriber();
-            var serialized = JsonConvert.SerializeObject(message);
+            var serialized = SerializeInGameMessage(message);
             return await pubsub.PublishAsync(RedisChannel.Literal("uev" + message.User.UserId), serialized);
         }
 
